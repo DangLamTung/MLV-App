@@ -242,6 +242,23 @@ static void frame_index_sort(frame_index_t *frame_index, uint32_t entries)
     } while (n > 1);
 }
 
+/* Decode the stored data of one frame of a CRX clip */
+int decodeMlvCrxFrame(mlvObject_t * video, const uint8_t * data, uint32_t size, uint16_t * unpacked_frame)
+{
+    int width = video->RAWI.xRes;
+    int height = video->RAWI.yRes;
+    int bitdepth = video->RAWI.raw_info.bits_per_pixel;
+
+    /* CRXV records say themselves how they were encoded */
+    if (isMlvCrxv(video)) return crx_decode_crxv(data, size, width, height, bitdepth, unpacked_frame);
+
+    /* bare samples: mlv_lite's own encodes use Canon's reduced-raw setup
+     * (planes in GRBG order), RAW burst pre-shoot frames its full-raw one */
+    return crx_decode_frame(data, size, width, height, bitdepth,
+                            crxCfaLayout(video->MLVI.videoClass), crxEncType(video->MLVI.videoClass),
+                            -1, unpacked_frame);
+}
+
 /* Unpack or decompress original raw data */
 int getMlvRawFrameUint16(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)
 {
@@ -394,11 +411,7 @@ int getMlvRawFrameUint16(mlvObject_t * video, uint64_t frameIndex, uint16_t * un
 
             pthread_mutex_unlock(video->main_file_mutex + chunk);
 
-            /* mlv_lite's own encodes use Canon's reduced-raw setup (planes
-             * in GRBG order); RAW burst pre-shoot frames its full-raw one */
-            int ret = crx_decode_frame(raw_frame, frame_size, width, height, bitdepth,
-                                       crxCfaLayout(video->MLVI.videoClass), crxEncType(video->MLVI.videoClass),
-                                       -1, unpackedFrame);
+            int ret = decodeMlvCrxFrame(video, raw_frame, frame_size, unpackedFrame);
             if (ret)
             {
                 DEBUG( printf("CRX decoder: failed with error code (%d)\n", ret); )
@@ -1449,7 +1462,7 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
         DEBUG( printf("\n%s\n", error_message); )
         return 1;
     }
-    else if((export_mode == MLV_LJ92) && isMlvCompressed(video))
+    else if((export_mode == MLV_LJ92) && isMlvCompressed(video) && !isMlvCrx(video)) // CRX can be converted to LJ92
     {
         sprintf(error_message, "MLV already compressed:  %s\nUse 'Fast Pass' instead", video->path);
         DEBUG( printf("\n%s\n", error_message); )
@@ -1917,7 +1930,7 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
             vidf_hdr.blockSize -= vidf_hdr.frameSpace;
             vidf_hdr.frameSpace = 0;
             /* for safety allocate max possible size buffer for VIDF block, calculated for 16bits per pixel */
-            block_buf = calloc(sizeof(mlv_vidf_hdr_t) + frame_size_unpacked, 1);
+            block_buf = calloc(sizeof(mlv_vidf_hdr_t) + MAX(frame_size_unpacked, frame_size), 1);
             if(!block_buf)
             {
                 sprintf(error_message, "Could not allocate memory for VIDF block");
@@ -1925,7 +1938,7 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
                 return 1;
             }
             /* for safety allocate max possible size buffer for image data, calculated for 16bits per pixel */
-            frame_buf = calloc(frame_size_unpacked, 1);
+            frame_buf = calloc(MAX(frame_size_unpacked, frame_size), 1);
             if(!frame_buf)
             {
                 sprintf(error_message, "Could not allocate memory for VIDF frame");
@@ -1977,8 +1990,7 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
                 }
                 if(isMlvCrx(video))
                 {
-                    int ret = crx_decode_frame((uint8_t*)frame_buf, frame_size, video->RAWI.xRes, video->RAWI.yRes, video->RAWI.raw_info.bits_per_pixel,
-                                                   crxCfaLayout(video->MLVI.videoClass), crxEncType(video->MLVI.videoClass), -1, frame_buf_unpacked);
+                    int ret = decodeMlvCrxFrame(video, (uint8_t*)frame_buf, frame_size, frame_buf_unpacked);
                     if(ret)
                     {
                         sprintf(error_message, "Averaging: could not decode CRX frame: error %d", ret);
@@ -2087,7 +2099,7 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
                 if(!ret)
                 {
                     int ret = getMlvRawFrameUint16(video, frame_index, frame_buf_unpacked);
-                    if (ret == 0)
+                    if (ret == 0 || isMlvCrx(video)) // a damaged CRX frame is written as it plays, the header can only name one format
                     {
                         dng_pack_image_bits((uint16_t*)frame_buf, frame_buf_unpacked, video->RAWI.xRes, video->RAWI.yRes, video->RAWI.raw_info.bits_per_pixel, 0);
                         vidf_hdr.blockSize = sizeof(mlv_vidf_hdr_t) + frame_size_packed;
@@ -2444,7 +2456,16 @@ static int crx_probe_levels(mlvObject_t * video)
         file_set_pos(video->file[chunk], video->video_index[f].frame_offset, SEEK_SET);
         int ok = n >= 12 && fread(h, n, 1, video->file[chunk]) == 1;
         pthread_mutex_unlock(video->main_file_mutex + chunk);
-        if (!ok || h[0] != 0xFF || h[1] != 0x01) continue;
+        if (!ok) continue;
+
+        if (isMlvCrxv(video))
+        {
+            int levels = crx_crxv_levels(h, n);
+            if (levels >= 0) return levels;
+            continue;
+        }
+
+        if (h[0] != 0xFF || h[1] != 0x01) continue;
 
         int planes = 0, subbands = 0;
         for (uint32_t o = 12; o + 12 <= n && h[o] == 0xFF && (h[o + 1] == 0x02 || h[o + 1] == 0x03); o += 12)

@@ -2421,6 +2421,51 @@ int crxFreeImageData(CrxImage *img)
   return 0;
 }
 
+/* decode a sample whose header fields are known; hdr has the half-size plane
+ * dimensions, as crxLoadRaw sets them up for 4 planes */
+static int crx_decode_sample(crx_data_header_t *hdr, const uint8_t *data,
+                             uint32_t size, uint16_t *out)
+{
+  CrxMemStream stream = {data, size};
+  CrxImage img;
+  memset(&img, 0, sizeof(img));
+  img.input = &stream;
+
+  int ret = 0;
+  if (crxSetupImageData(hdr, &img, (int16_t *)out, 0, size,
+                        hdr->mdatHdrSize, (uint8_t *)data))
+  {
+    crxFreeImageData(&img);
+    return -2;
+  }
+
+  int results[4] = {0, 0, 0, 0};
+#pragma omp parallel for
+  for (int32_t plane = 0; plane < 4; ++plane)
+  {
+    try
+    {
+      results[plane] = crxDecodePlane(&img, plane);
+    }
+    catch (...)
+    {
+      results[plane] = -3;
+    }
+  }
+  for (int plane = 0; plane < 4; ++plane)
+    if (results[plane])
+      ret = results[plane];
+
+  // encoding type 3 stores the planes decorrelated: back to RGGB rows once
+  // all four are decoded (as crxLoadRaw)
+  if (!ret && img.encType == 3)
+    for (int i = 0; i < img.planeHeight; ++i)
+      crxConvertPlaneLine(&img, i);
+
+  crxFreeImageData(&img);
+  return ret;
+}
+
 /* MLV App entry: decode one CRX sample (tile/plane/subband headers + plane
  * data, as in a CR3 track) of a single-tile frame into width x height
  * 16-bit values.  CMP1 is rebuilt from the frame parameters.
@@ -2482,43 +2527,107 @@ extern "C" int crx_decode_frame(const uint8_t *data, uint32_t size,
   hdr.tileWidth = (width >> 1) / tiles;
   hdr.f_height = hdr.tileHeight = height >> 1;
 
-  CrxMemStream stream = {data, size};
-  CrxImage img;
-  memset(&img, 0, sizeof(img));
-  img.input = &stream;
+  return crx_decode_sample(&hdr, data, size, out);
+}
 
-  int ret = 0;
-  if (crxSetupImageData(&hdr, &img, (int16_t *)out, 0, size,
-                        hdr.mdatHdrSize, (uint8_t *)data))
+static inline uint32_t crxv_u32(const uint8_t *p)
+{
+  return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+#define CRXV_HEADER_SIZE 192
+#define CRXV_SIZES_OFFSET 32
+#define CRXV_MAX_PIECES ((CRXV_HEADER_SIZE - CRXV_SIZES_OFFSET) / 4)
+#define CMP1_SIZE 32 // up to mdatHdrSize; Canon writes 52 bytes
+#define crxv_align(x) (((uint64_t)(x) + 63) & ~(uint64_t)63)
+
+static int crxv_check(const uint8_t *data, uint32_t size)
+{
+  if (!data || size < CRXV_HEADER_SIZE + CMP1_SIZE || memcmp(data, "CRXV", 4) ||
+      crxv_u32(data + 4) != 1)
+    return -1;
+  uint32_t pieces = crxv_u32(data + 8), cmp1Size = crxv_u32(data + 12);
+  if (pieces < 1 || pieces > CRXV_MAX_PIECES || cmp1Size < CMP1_SIZE ||
+      cmp1Size > size - CRXV_HEADER_SIZE)
+    return -1;
+  return 0;
+}
+
+extern "C" int crx_crxv_levels(const uint8_t *data, uint32_t size)
+{
+  if (crxv_check(data, size))
+    return -1;
+  return data[CRXV_HEADER_SIZE + 26] & 0xF;
+}
+
+extern "C" int crx_decode_crxv(const uint8_t *data, uint32_t size,
+                               int width, int height, int bits, uint16_t *out)
+{
+  if (crxv_check(data, size))
+    return -1;
+
+  // CMP1, read as LibRaw's crxParseImageHeader does
+  const uint8_t *cmp1 = data + CRXV_HEADER_SIZE;
+  crx_data_header_t hdr;
+  memset(&hdr, 0, sizeof(hdr));
+  hdr.version = crx_sgetn(2, cmp1 + 4);
+  hdr.f_width = crx_sgetn(4, cmp1 + 8);
+  hdr.f_height = crx_sgetn(4, cmp1 + 12);
+  hdr.tileWidth = crx_sgetn(4, cmp1 + 16);
+  hdr.tileHeight = crx_sgetn(4, cmp1 + 20);
+  hdr.nBits = cmp1[24];
+  hdr.nPlanes = cmp1[25] >> 4;
+  hdr.cfaLayout = cmp1[25] & 0xF;
+  hdr.encType = cmp1[26] >> 4;
+  hdr.imageLevels = cmp1[26] & 0xF;
+  hdr.hasTileCols = cmp1[27] >> 7;
+  hdr.hasTileRows = (cmp1[27] >> 6) & 1;
+  hdr.mdatHdrSize = crx_sgetn(4, cmp1 + 28);
+
+  if ((hdr.version != 0x100 && hdr.version != 0x200) || hdr.nPlanes != 4 ||
+      hdr.nBits < 9 || hdr.nBits > 14 || hdr.cfaLayout > 3 ||
+      (hdr.encType != 0 && hdr.encType != 3) || hdr.imageLevels > 3)
+    return -1;
+  // the pixel buffer and the levels in the file go by the clip's RAWI block
+  if (hdr.f_width != width || hdr.f_height != height || hdr.nBits != bits ||
+      width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
+      hdr.tileWidth <= 0 || hdr.tileHeight <= 0 ||
+      hdr.tileWidth > width || hdr.tileHeight > height ||
+      (hdr.tileWidth & 1) || (hdr.tileHeight & 1))
+    return -4;
+
+  // put the pieces back together
+  uint32_t pieces = crxv_u32(data + 8);
+  uint64_t pos = CRXV_HEADER_SIZE + crxv_align(crxv_u32(data + 12));
+  uint8_t *sample = (uint8_t *)malloc(size);
+  if (!sample)
+    return -5;
+  uint32_t sampleSize = 0;
+  for (uint32_t i = 0; i < pieces; i++)
   {
-    crxFreeImageData(&img);
-    return -2;
+    uint32_t n = crxv_u32(data + CRXV_SIZES_OFFSET + 4 * i);
+    if (!n)
+      continue;
+    if (pos > size || n > size - pos) // cut off
+    {
+      free(sample);
+      return -6;
+    }
+    memcpy(sample + sampleSize, data + pos, n);
+    sampleSize += n;
+    pos += crxv_align(n);
   }
 
-  int results[4] = {0, 0, 0, 0};
-#pragma omp parallel for
-  for (int32_t plane = 0; plane < 4; ++plane)
+  int ret = -1;
+  if (hdr.mdatHdrSize >= 12 && (uint32_t)hdr.mdatHdrSize <= sampleSize)
   {
-    try
-    {
-      results[plane] = crxDecodePlane(&img, plane);
-    }
-    catch (...)
-    {
-      results[plane] = -3;
-    }
+    hdr.f_width >>= 1;
+    hdr.f_height >>= 1;
+    hdr.tileWidth >>= 1;
+    hdr.tileHeight >>= 1;
+    ret = crx_decode_sample(&hdr, sample, sampleSize, out);
   }
-  for (int plane = 0; plane < 4; ++plane)
-    if (results[plane])
-      ret = results[plane];
-
-  // encoding type 3 stores the planes decorrelated: back to RGGB rows once
-  // all four are decoded (as crxLoadRaw)
-  if (!ret && img.encType == 3)
-    for (int i = 0; i < img.planeHeight; ++i)
-      crxConvertPlaneLine(&img, i);
-
-  crxFreeImageData(&img);
+  free(sample);
   return ret;
 }
 

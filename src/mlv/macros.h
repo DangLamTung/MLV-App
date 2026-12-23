@@ -21,7 +21,7 @@
 #define getMlvFrames(video) (video)->frames
 #define getMlvBitdepth(video) (video)->RAWI.raw_info.bits_per_pixel
 #define getMlvCompression(video) \
-    (((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_CRX)      ? \
+    (isMlvCrx(video)                                            ? \
         ((video)->crx_levels == 0 ? "CRX lossless" : \
          (video)->crx_levels > 0  ? "CRX lossy (C-RAW)" : "CRX") : \
      ((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_JPEG2K)   ? "JPEG2000" : \
@@ -29,14 +29,20 @@
      "Uncompressed")
 #define isMlvLj92(video)      (((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? 1 : 0)
 #define isMlvJpeg2000(video)  (((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_JPEG2K) ? 1 : 0)
-#define isMlvCrx(video)       (((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_CRX) ? 1 : 0)
+/* frames are CRXV records (EOS R8, EOS R): that bit without FLAG_CRX */
+#define isMlvCrxv(video) \
+    ((((video)->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRXV)) == MLV_VIDEO_CLASS_FLAG_CRXV) ? 1 : 0)
+/* any CRX clip: bare samples (EOS M6 II) or CRXV records */
+#define isMlvCrx(video) \
+    (((video)->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRXV)) ? 1 : 0)
 /* CRX decoder setup (crx_decode_frame): Canon's full-raw encodes or mlv_lite's own */
 #define crxCfaLayout(videoClass) (((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_FULL) ? 0 : 1)
 #define crxEncType(videoClass)   ((((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_FULL) && \
                                    !((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_ENC0)) ? 3 : 0)
 #define isMlvCompressed(video) \
     (((video)->MLVI.videoClass & \
-      (MLV_VIDEO_CLASS_FLAG_LJ92 | MLV_VIDEO_CLASS_FLAG_JPEG2K | MLV_VIDEO_CLASS_FLAG_CRX)) ? 1 : 0)
+      (MLV_VIDEO_CLASS_FLAG_LJ92 | MLV_VIDEO_CLASS_FLAG_JPEG2K | \
+       MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRXV)) ? 1 : 0)
 #define getMlvFramerate(video) (video)->frame_rate
 #define getMlvFramerateOrig(video) (double)(video->MLVI.sourceFpsNom / (double)video->MLVI.sourceFpsDenom)
 #define getMlvFrameNumber(video, frame_index) (video)->video_index[(frame_index)].frame_number

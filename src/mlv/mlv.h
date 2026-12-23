@@ -46,6 +46,10 @@
  * one; mlv_lite 1:1 lossless takes): equal tiles, cfaLayout 0 as FULL, but
  * encType 0 and no wavelet levels */
 #define MLV_VIDEO_CLASS_FLAG_CRX_ENC0   0x1000
+/* the same bit *without* FLAG_CRX: each frame is a CRXV record, i.e. the CRX
+ * sample in 64-byte aligned pieces together with Canon's own CMP1 header
+ * (mlv_lite on the EOS R8, raw video on the EOS R); see crx_decode_crxv() */
+#define MLV_VIDEO_CLASS_FLAG_CRXV       0x1000
 
 #define MLV_AUDIO_CLASS_FLAG_LZMA       0x80
 

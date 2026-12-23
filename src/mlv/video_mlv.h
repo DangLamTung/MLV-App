@@ -18,6 +18,10 @@ mlvObject_t * initMlvObjectWithMcrawClip(char * mlvPath, int preview, int * err,
 /* Initialises an MLV object. That's all you need to know */
 mlvObject_t * initMlvObject();
 
+/* Decodes the stored data of one frame of a CRX clip (isMlvCrx) to unpacked
+ * 16 bit Bayer data. Returns 0 on success */
+int decodeMlvCrxFrame(mlvObject_t * video, const uint8_t * data, uint32_t size, uint16_t * unpacked_frame);
+
 /* Prints everything you'll ever need to know */
 void printMlvInfo(mlvObject_t * video);
 

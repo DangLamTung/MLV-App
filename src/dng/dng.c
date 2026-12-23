@@ -37,6 +37,7 @@
 #include "../mlv/llrawproc/llrawproc.h"
 #include "../mlv/mcraw/mcraw.h"
 #include "../mlv/macros.h"
+#include "../mlv/video_mlv.h"
 
 #define IFD0_COUNT 41
 #define EXIF_IFD_COUNT 11
@@ -1089,19 +1090,12 @@ static int dng_get_frame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_
 #ifndef STDOUT_SILENT
             printf("Can not read raw frame from %s\n", mlv_data->path);
 #endif
+            pthread_mutex_unlock(mlv_data->main_file_mutex + chunk);
             return -1;
         }
+        pthread_mutex_unlock(mlv_data->main_file_mutex + chunk);
 
-        /* as for playback: the encoder setup from the clip's class flags */
-        ret = crx_decode_frame((uint8_t*)dng_data->image_buf2,
-                               stored_size,
-                               mlv_data->RAWI.xRes,
-                               mlv_data->RAWI.yRes,
-                               mlv_data->RAWI.raw_info.bits_per_pixel,
-                               crxCfaLayout(mlv_data->MLVI.videoClass),
-                               crxEncType(mlv_data->MLVI.videoClass),
-                               -1,
-                               dng_data->image_buf_unpacked);
+        ret = decodeMlvCrxFrame(mlv_data, (uint8_t*)dng_data->image_buf2, stored_size, dng_data->image_buf_unpacked);
         if (ret)
         {
 #ifndef STDOUT_SILENT

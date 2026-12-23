@@ -21,6 +21,22 @@ int crx_decode_frame(const uint8_t *data, uint32_t size,
                      int width, int height, int bits,
                      int cfa_layout, int enc_type, int levels, uint16_t *out);
 
+/* Decode one CRXV record: a frame of an MLV with MLV_VIDEO_CLASS_FLAG_CRXV
+ * (mlv_lite on the EOS R8, raw video on the EOS R).  It holds the same CRX
+ * sample cut into pieces, each starting on a 64-byte boundary, and the
+ * encoder's CMP1 header, from which plane order, encoding type, wavelet
+ * levels and tiles are taken.  Little endian:
+ *   +0 "CRXV"  +4 version (1)  +8 number of pieces  +12 CMP1 size
+ *   +32 piece sizes (32 bit each)  +192 CMP1, then the pieces
+ * width, height and bits must match CMP1.  Returns 0 on success. */
+int crx_decode_crxv(const uint8_t *data, uint32_t size,
+                    int width, int height, int bits, uint16_t *out);
+
+/* Wavelet levels from the first bytes of a CRXV record (at least
+ * CRXV_PROBE_SIZE): 0 = lossless, 3 = C-RAW, -1 = not a CRXV record */
+#define CRXV_PROBE_SIZE 224
+int crx_crxv_levels(const uint8_t *data, uint32_t size);
+
 #ifdef __cplusplus
 }
 #endif
