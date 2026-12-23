@@ -32,6 +32,7 @@
 #include "hist.h"
 #include "darkframe.h"
 #include "../../processing/raw_processing.h"
+#include "../camid/camera_id.h"
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
@@ -114,17 +115,12 @@ static void _scale_restricted_range(struct raw_info * raw_info, uint16_t * image
 }
 
 /* rescale restricted to imaginary 10-12bit levels of lossless raw data to about real 14bit range */
-static void scale_restricted_range(struct raw_info * raw_info, uint16_t * image_data, int low_iso, int high_iso)
+static void scale_restricted_range(struct raw_info * raw_info, uint16_t * image_data, int is_digital_gain)
 {
     int32_t bd = ceil(log2(raw_info->white_level - raw_info->black_level));
 
     // Digital gain? Add 1 bit…
-    int32_t add_bit = 0;
-
-    if (low_iso != high_iso && high_iso >= 6400)
-    {
-        add_bit = 1;
-    }
+    int32_t add_bit = is_digital_gain ? 1 : 0;
 
     int32_t actual_white_level = raw_info->black_level + ((1 << (bd + add_bit)) - 1);
     int32_t scaled_white_level = (raw_info->white_level - raw_info->black_level) * (1 << (14 - bd));
@@ -160,6 +156,7 @@ llrawprocObject_t * initLLRawProcObject()
     llrawproc->fpm_status = 0;
     llrawproc->bpm_status = 0;
     llrawproc->compute_stripes = 0;
+
     llrawproc->dual_iso = 0;
     llrawproc->diso_pattern = 0;
     llrawproc->diso_auto_correction = -1;
@@ -168,6 +165,7 @@ llrawprocObject_t * initLLRawProcObject()
     llrawproc->diso_averaging = 0;
     llrawproc->diso_alias_map = 0;
     llrawproc->diso_frblending = 1;
+
     llrawproc->dark_frame = 0;
 
     llrawproc->dark_frame_filename = NULL;
@@ -193,6 +191,7 @@ void freeLLRawProcObject(mlvObject_t * video)
     df_free(video);
     free_luts(video->llrawproc->raw2ev, video->llrawproc->ev2raw);
     free_pixel_maps(&(video->llrawproc->focus_pixel_map), &(video->llrawproc->bad_pixel_map));
+    dualiso_cleanup_mix_curve();
     free(video->llrawproc);
 }
 
@@ -223,12 +222,11 @@ void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t
         make_14bit(raw_image_buff, raw_image_size, &raw_info);
     }
 
-    /* initialize dual iso black and white levels */
-    llrpResetDngBWLevels(video);
-
     /* initialise or update the LUTs if the black level has changed */
     if (video->llrawproc->prev_black_level != raw_info.black_level)
     {
+        llrpResetDngBWLevels(video);
+
         free_luts(video->llrawproc->raw2ev, video->llrawproc->ev2raw);
         video->llrawproc->raw2ev = get_raw2ev(raw_info.black_level);
         video->llrawproc->ev2raw = get_ev2raw(raw_info.black_level);
@@ -319,20 +317,20 @@ void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t
         raw_info.active_area.y1 = 0;
         raw_info.active_area.x2 = raw_info.width;
         raw_info.active_area.y2 = raw_info.height;
-        
-        /* detect if lossless raw data is restricted to imaginary 8-12bit levels */
-        int restricted_lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && raw_info.white_level < 15000;
 
-        if(restricted_lossless)
+        uint32_t low_iso = MIN(video->llrawproc->diso1, video->llrawproc->diso2);
+        uint32_t high_iso = MAX(video->llrawproc->diso1, video->llrawproc->diso2);
+
+        int is_digital_gain = low_iso != high_iso && high_iso > camidGetMaxAnalogIso(video->IDNT.cameraModel);
+
+        /* detect if raw data is restricted to imaginary 8-12bit levels */
+        if (raw_info.white_level < raw_info.black_level + (1<<13))
         {
 #ifndef STDOUT_SILENT
             printf("\nScaling raw data range...\n");
             printf("Raw_Black = %d, Raw_White = %d <= BEFORE SCALING\n", raw_info.black_level, raw_info.white_level);
 #endif
-            int low_iso = MIN(video->llrawproc->diso1, video->llrawproc->diso2);
-            int high_iso = MAX(video->llrawproc->diso1, video->llrawproc->diso2);
-
-            scale_restricted_range(&raw_info, raw_image_buff, low_iso, high_iso);
+            scale_restricted_range(&raw_info, raw_image_buff, is_digital_gain);
 
 #ifndef STDOUT_SILENT
             printf("Raw_Black = %d, Raw_White = %d <= AFTER SCALING\n", raw_info.black_level, raw_info.white_level);
@@ -353,6 +351,7 @@ void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t
                                video->llrawproc->dark_frame,
                                video->llrawproc->diso1,
                                video->llrawproc->diso2,
+                               is_digital_gain,
                                &video->llrawproc->diso_pattern,
                                &video->llrawproc->diso_auto_correction,
                                &video->llrawproc->diso_ev_correction,
@@ -369,10 +368,18 @@ void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t
             video->llrawproc->dng_white_level = raw_info.white_level << bits_shift;
             video->llrawproc->dng_bit_depth = 16;
 
-            /* for dualiso blacklevel may have been changed. Correct values needed for following pixel fixes */
-            free_luts(video->llrawproc->raw2ev, video->llrawproc->ev2raw);
-            video->llrawproc->raw2ev = get_raw2ev(video->llrawproc->dng_black_level);
-            video->llrawproc->ev2raw = get_ev2raw(video->llrawproc->dng_black_level);
+            static int prev_dng_black_level = -1;
+            static int * diso_raw2ev = NULL, * diso_ev2raw = NULL;
+
+            /* initialise or update the LUTs if the black level has changed */
+            if (prev_dng_black_level != video->llrawproc->dng_black_level)
+            {
+                free_luts(diso_raw2ev, diso_ev2raw);
+                diso_raw2ev = get_raw2ev(video->llrawproc->dng_black_level);
+                diso_ev2raw = get_ev2raw(video->llrawproc->dng_black_level);
+
+                prev_dng_black_level = video->llrawproc->dng_black_level;
+            }
 
             /* fix focus pixels */
             if (video->llrawproc->focus_pixels && video->llrawproc->fpm_status < 3)
@@ -395,8 +402,8 @@ void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t
                                  unified_mode,
                                  2,
                                  0,
-                                 video->llrawproc->raw2ev,
-                                 video->llrawproc->ev2raw);
+                                 diso_raw2ev,
+                                 diso_ev2raw);
             }
 
             /* fix bad pixels */
@@ -417,14 +424,9 @@ void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t
                                video->llrawproc->bps_method,
                                2,
                                0,
-                               video->llrawproc->raw2ev,
-                               video->llrawproc->ev2raw);
+                               diso_raw2ev,
+                               diso_ev2raw);
             }
-
-            /* revert LUTs */
-            free_luts(video->llrawproc->raw2ev, video->llrawproc->ev2raw);
-            video->llrawproc->raw2ev = get_raw2ev(raw_info.black_level);
-            video->llrawproc->ev2raw = get_ev2raw(raw_info.black_level);
         }
         /*
         else if (video->llrawproc->dual_iso == 2) // Preview mode

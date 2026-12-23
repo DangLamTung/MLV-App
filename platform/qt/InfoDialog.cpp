@@ -19,3 +19,9 @@ InfoDialog::~InfoDialog()
 {
     delete ui;
 }
+
+void InfoDialog::showEvent(QShowEvent *event)
+{
+    adjustSize();
+    QDialog::showEvent(event);
+}

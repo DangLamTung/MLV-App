@@ -8,6 +8,8 @@
 #include "MainWindow.h"
 #include "ui_MainWindow.h"
 #include "math.h"
+#include <memory>
+#include <atomic>
 
 #include <QMessageBox>
 #include <QThread>
@@ -23,14 +25,19 @@
 #include <QScreen>
 #include <QMimeData>
 #include <QDir>
+#include <QDebug>
 #include <QSpacerItem>
 #include <QDate>
 #include <QStorageInfo>
 #include <QColorDialog>
+#include <QElapsedTimer>
 #include <unistd.h>
 #include <math.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef Q_OS_MACX
 #include "AvfLibWrapper.h"
@@ -100,7 +107,10 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui(new Ui::MainWindow)
 {
     //Change working directory for C part
-    chdir( QCoreApplication::applicationDirPath().toLatin1().data() );
+    if( !QDir::setCurrent( QCoreApplication::applicationDirPath() ) )
+    {
+        qWarning() << "Failed to change working directory";
+    }
 
     //Enable color management for macOS
     auto format = QSurfaceFormat::defaultFormat();
@@ -146,7 +156,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
 
     //Init the lib
     initLib();
-    
+
     resetSliders();
 
     //Setup Toning (has to be done after initLib())
@@ -162,11 +172,12 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     //Connect Export Handler
     connect( this, SIGNAL(exportReady()), this, SLOT(exportHandler()) );
 
+    m_pExportedFramesArray = NULL;
+
     //"Open with" for Windows or scripts
     if( argc > 1 )
     {
         QString fileName = QString( "%1" ).arg( argv[1] );
-
         //Exit if not an MLV file or aborted
         if( QFile(fileName).exists() && fileName.endsWith( ".mlv", Qt::CaseInsensitive ) )
         {
@@ -758,7 +769,7 @@ void MainWindow::on_actionOpen_triggered()
     if( !QDir( path ).exists() ) path = QDir::homePath();
 
     //Open File Dialog
-    QStringList files = QFileDialog::getOpenFileNames( this, tr("Open one or more MLV..."),
+    QStringList files = QFileDialog::getOpenFileNames( this, tr("Open one or more MLV…"),
                                                     path,
                                                     tr("Video (*.mlv *.MLV *.mcraw *.MCRAW)") );
 
@@ -951,7 +962,7 @@ int MainWindow::openMlv( QString fileName )
 
     ACTIVE_CLIP->updateMetadata( QString( "%1" ).arg( (char*)getMlvCamera( m_pMlvObject ) ),
                                  QString( "%1" ).arg( (char*)getMlvLens( m_pMlvObject ) ),
-                                 QString( "%1 x %2 pixels" ).arg( (int)getMlvWidth( m_pMlvObject ) ).arg( (int)getMlvHeight( m_pMlvObject ) ),
+                                 QString( "%1 × %2 pixels" ).arg( (int)getMlvWidth( m_pMlvObject ) ).arg( (int)getMlvHeight( m_pMlvObject ) ),
                                  QString( "%1" ).arg( m_pTimeCodeImage->getTimeCodeFromFps( (int)getMlvFrames( m_pMlvObject ), getMlvFramerate( m_pMlvObject ) ) ),
                                  QString( "%1" ).arg( (int)getMlvFrames( m_pMlvObject ) ),
                                  QString( "%1 fps" ).arg( getMlvFramerate( m_pMlvObject ) ),
@@ -1248,7 +1259,7 @@ void MainWindow::initGui( void )
     ui->actionShowHistogram->setChecked( true );
 
     //Export abort connection
-    connect( m_pStatusDialog, SIGNAL(abortPressed()), this, SLOT(exportAbort()) );
+    connect( m_pStatusDialog, SIGNAL(abortPressed()), this, SLOT(exportAbortPressed()) );
 
     //AudioTrackWave
     m_pAudioWave = new AudioWave();
@@ -1728,9 +1739,41 @@ void MainWindow::writeSettings()
     set.setValue( "backgroundcolorB", backgroundColor.blue() );
 }
 
+int MainWindow::confirmAbort( void )
+{
+    int paused = m_pStatusDialog->isPaused();
+
+    // Pause time
+    m_pStatusDialog->togglePauseResume( 0 );
+
+    int abortExport = QMessageBox::warning(
+        this,
+        tr( "%1 – Abort Export" ).arg( APPNAME ),
+        tr( "Are you sure you want to abort export?" ),
+        tr( "Continue export" ),
+        tr( "Abort export" ),
+        0, 0
+    );
+
+    // Restore previous state
+    m_pStatusDialog->togglePauseResume( paused ? 0 : 1 );
+
+    if( abortExport )
+    {
+        exportAbort();
+    }
+    else
+    {
+        m_exportAbortPressed = false;
+    }
+
+    return abortExport;
+}
+
 //Start Export via Pipe
 void MainWindow::startExportPipe(QString fileName)
 {
+    mlv_clear_last_error();
     bool staberr = false;
     //ffmpeg existing?
     {
@@ -1813,11 +1856,6 @@ void MainWindow::startExportPipe(QString fileName)
     //enable low level raw fixes (if wanted)
     if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
 
-    //StatusDialog
-    m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
-    m_pStatusDialog->ui->progressBar->setValue( 0 );
-    m_pStatusDialog->open();
-
     //Audio Export
     QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
     QString ffmpegAudioCommand;
@@ -1838,19 +1876,41 @@ void MainWindow::startExportPipe(QString fileName)
     //If audio only, exit here
     if( m_codecProfile == CODEC_AUDIO_ONLY )
     {
+        static int numberOfJobs = 1;
+        static int jobNumber = 0;
+
+        if( ++jobNumber == 1 )
+        {
+            numberOfJobs = m_exportQueue.size();
+
+            m_pStatusDialog->ui->progressBar->setMaximum( numberOfJobs );
+            m_pStatusDialog->ui->progressBar->setValue( 0 );
+            m_pStatusDialog->ui->totalProgressBar->hide();
+            m_pStatusDialog->ui->labelEstimatedTime->setText( "" );
+            m_pStatusDialog->ui->pushButtonPause->hide();
+            m_pStatusDialog->layout()->activate();
+            m_pStatusDialog->adjustSize();
+            m_pStatusDialog->open();
+        }
+
         //Set Status
-        m_pStatusDialog->ui->progressBar->setValue( (m_exportQueue.first()->cutOut() - 1) - ( m_exportQueue.first()->cutIn() - 1 ) + 1 );
-        m_pStatusDialog->ui->progressBar->repaint();
+        m_pStatusDialog->ui->progressBar->setValue( jobNumber );
         qApp->processEvents();
+
+        if( jobNumber == numberOfJobs )
+        {
+            jobNumber = 0;
+        }
 
         if( !doesMlvHaveAudio( m_pMlvObject ) )
         {
             //Hide Status Dialog
             m_pStatusDialog->close();
             qApp->processEvents();
+
             //Then show error
             int ret = QMessageBox::critical( this,
-                                             tr( "MLV App - Export file error" ),
+                                             tr( "%1 – Export file error" ).arg( APPNAME ),
                                              tr( "No audio track available in MLV for export.\nHow do you like to proceed?" ),
                                              tr( "Continue" ),
                                              tr( "Abort batch export" ),
@@ -1862,7 +1922,7 @@ void MainWindow::startExportPipe(QString fileName)
         }
 
         //Delete wav file if aborted
-        if( m_exportAbortPressed )
+        if( m_exportAbortPressed && confirmAbort() )
         {
             QFile *file = new QFile( wavFileName );
             if( file->exists() ) file->remove();
@@ -1879,6 +1939,11 @@ void MainWindow::startExportPipe(QString fileName)
         emit exportReady();
         return;
     }
+
+    //StatusDialog
+    m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
+    m_pStatusDialog->ui->progressBar->setValue( 0 );
+    m_pStatusDialog->open();
 
     //HDR detection check
     bool isHdrClip = false;
@@ -2125,7 +2190,7 @@ void MainWindow::startExportPipe(QString fileName)
             imgBuffer = ( uint16_t* )malloc( frameSize * sizeof( uint16_t ) );
 
             //Frames in the export queue?!
-            int totalFrames = 0;
+            uint32_t totalFrames = 0;
             for( int i = 0; i < m_exportQueue.size(); i++ )
             {
                 totalFrames += m_exportQueue.at(i)->cutOut() - m_exportQueue.at(i)->cutIn() + 1;
@@ -2175,16 +2240,30 @@ void MainWindow::startExportPipe(QString fileName)
                     fflush(pPipeStab);
                 }
 
+                uint32_t framesToDo = totalFrames - ( ( i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 ) >> 1 );
+
                 //Set Status
                 m_pStatusDialog->ui->progressBar->setValue( ( i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 ) >> 1 );
-                m_pStatusDialog->ui->progressBar->repaint();
-                m_pStatusDialog->drawTimeFromToDoFrames( totalFrames - ( ( i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 ) >> 1 ) );
+                m_pStatusDialog->totalProgressBar( framesToDo );
+                m_pStatusDialog->drawTimeFromToDoFrames( framesToDo );
                 qApp->processEvents();
 
-                //Check diskspace
+                //Check disk space
                 checkDiskFull( fileName );
+
+                //Check for allocation failure / error
+                char errBuf[512] = {0};
+                mlv_get_last_error_copy( errBuf, sizeof(errBuf) );
+                if( errBuf[0] != '\0' )
+                {
+                    QMessageBox::critical( this, tr( "Export Failed" ), tr( "Memory allocation error:\n\n%1" ).arg( QString::fromUtf8( errBuf ) ) );
+                    mlv_clear_last_error();
+                    exportAbort();
+                    break;
+                }
+
                 //Abort pressed? -> End the loop
-                if( m_exportAbortPressed ) break;
+                if( m_exportAbortPressed && confirmAbort() ) break;
             }
             //Close pipe
             if( pclose( pPipeStab ) != 0 )
@@ -2661,7 +2740,7 @@ void MainWindow::startExportPipe(QString fileName)
             imgBuffer = ( uint16_t* )malloc( frameSize * sizeof( uint16_t ) );
 
             //Frames in the export queue?!
-            int totalFrames = 0;
+            uint32_t totalFrames = 0;
             for( int i = 0; i < m_exportQueue.size(); i++ )
             {
                 totalFrames += m_exportQueue.at(i)->cutOut() - m_exportQueue.at(i)->cutIn() + 1;
@@ -2671,8 +2750,26 @@ void MainWindow::startExportPipe(QString fileName)
             uint16_t * imgBufferScaled;
             imgBufferScaled = ( uint16_t* )malloc( width * height * 3 * sizeof( uint16_t ) );
 
+            //Persist scaling pool and resizer across frames when scaled is true
+            std::unique_ptr<avir_scale_thread_pool> p_scaling_pool;
+            std::unique_ptr<avir::CImageResizer<>> p_image_resizer;
+            avir::CImageResizerVars vars;
+            if( scaled )
+            {
+                p_scaling_pool.reset(new avir_scale_thread_pool());
+                vars.ThreadPool = p_scaling_pool.get();
+                avir::CImageResizerParamsUltra roptions;
+                p_image_resizer.reset(new avir::CImageResizer<>( 16, 0, roptions ));
+            }
+
+            uint32_t cutInFrame = m_exportQueue.first()->cutIn() - 1;
+            uint32_t cutOutFrame = m_exportQueue.first()->cutOut();
+
+            QElapsedTimer statusTimer;
+            statusTimer.start();
+
             //Get all pictures and send to pipe
-            for( uint32_t i = (m_exportQueue.first()->cutIn() - 1); i < m_exportQueue.first()->cutOut(); i++ )
+            for( uint32_t i = cutInFrame; i < cutOutFrame; i++ )
             {
                 if( m_codecProfile == CODEC_TIFF && m_codecOption == CODEC_TIFF_AVG && i > 128 ) break;
 
@@ -2683,11 +2780,7 @@ void MainWindow::startExportPipe(QString fileName)
                     getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
                     m_pRenderThread->unlock();
 
-                    avir_scale_thread_pool scaling_pool;
-                    avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
-                    avir::CImageResizerParamsUltra roptions;
-                    avir::CImageResizer<> image_resizer( 16, 0, roptions );
-                    image_resizer.resizeImage( imgBuffer,
+                    p_image_resizer->resizeImage( imgBuffer,
                                                getMlvWidth(m_pMlvObject),
                                                getMlvHeight(m_pMlvObject), 0,
                                                imgBufferScaled,
@@ -2697,7 +2790,6 @@ void MainWindow::startExportPipe(QString fileName)
 
                     //Write to pipe
                     fwrite(imgBufferScaled, sizeof( uint16_t ), width * height * 3, pPipe);
-                    fflush(pPipe);
                 }
                 else
                 {
@@ -2708,29 +2800,51 @@ void MainWindow::startExportPipe(QString fileName)
 
                     //Write to pipe
                     fwrite(imgBuffer, sizeof( uint16_t ), frameSize, pPipe);
-                    fflush(pPipe);
                 }
 
-                //Set Status
-                if( !( m_exportQueue.first()->vidStabEnabled() && m_codecProfile == CODEC_H264 ) )
+                //Set Status (throttled to ~100ms intervals to keep UI and abort responsive)
+                uint32_t currentProgress = i - cutInFrame + 1;
+                uint32_t totalClipFrames = cutOutFrame - cutInFrame;
+                if( statusTimer.elapsed() >= 100 || currentProgress == totalClipFrames )
                 {
-                    m_pStatusDialog->ui->progressBar->setValue( i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 );
-                    m_pStatusDialog->ui->progressBar->repaint();
-                    m_pStatusDialog->drawTimeFromToDoFrames( totalFrames - i + ( m_exportQueue.first()->cutIn() - 1 ) - 1 );
-                }
-                else
-                {
-                    m_pStatusDialog->ui->progressBar->setValue( ( totalFrames + i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 ) >> 1 );
-                    m_pStatusDialog->ui->progressBar->repaint();
-                    m_pStatusDialog->drawTimeFromToDoFrames( totalFrames - ( ( totalFrames + i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 ) >> 1 ) );
-                }
-                qApp->processEvents();
+                    statusTimer.restart();
+                    if( !( m_exportQueue.first()->vidStabEnabled() && m_codecProfile == CODEC_H264 ) )
+                    {
+                        uint32_t framesToDo = totalFrames - i + ( m_exportQueue.first()->cutIn() - 1 ) - 1;
 
-                //Check diskspace
-                checkDiskFull( fileName );
+                        m_pStatusDialog->ui->progressBar->setValue( i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 );
+                        m_pStatusDialog->totalProgressBar( framesToDo );
+                        m_pStatusDialog->drawTimeFromToDoFrames( framesToDo );
+                    }
+                    else
+                    {
+                        uint32_t framesToDo = totalFrames - ( ( totalFrames + i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 ) >> 1 );
+
+                        m_pStatusDialog->ui->progressBar->setValue( ( totalFrames + i - ( m_exportQueue.first()->cutIn() - 1 ) + 1 ) >> 1 );
+                        m_pStatusDialog->totalProgressBar( framesToDo );
+                        m_pStatusDialog->drawTimeFromToDoFrames( framesToDo );
+                    }
+                    qApp->processEvents();
+
+                    //Check disk space
+                    checkDiskFull( fileName );
+                }
+
+                //Check for allocation failure / error
+                char errBuf[512] = {0};
+                mlv_get_last_error_copy( errBuf, sizeof(errBuf) );
+                if( errBuf[0] != '\0' )
+                {
+                    QMessageBox::critical( this, tr( "Export Failed" ), tr( "Memory allocation error:\n\n%1" ).arg( QString::fromUtf8( errBuf ) ) );
+                    mlv_clear_last_error();
+                    exportAbort();
+                    break;
+                }
+
                 //Abort pressed? -> End the loop
-                if( m_exportAbortPressed ) break;
+                if( m_exportAbortPressed && confirmAbort() ) break;
             }
+            fflush(pPipe);
             //Close pipe
             if( pclose( pPipe ) != 0 )
             {
@@ -2773,6 +2887,11 @@ void MainWindow::startExportPipe(QString fileName)
 //CDNG output
 void MainWindow::startExportCdng(QString fileName)
 {
+    mlv_clear_last_error();
+    // Prevents resuming (double-clicks on the pause button) while the parallel loop is still running
+    if( m_pStatusDialog->m_isLoopRunning ) return;
+    m_pStatusDialog->m_isLoopRunning = true;
+
     //Disable GUI drawing
     m_dontDraw = true;
 
@@ -2784,17 +2903,6 @@ void MainWindow::startExportCdng(QString fileName)
     m_pMlvObject->current_cached_frame_active = 0;
     //enable low level raw fixes (if wanted)
     if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
-
-    //StatusDialog
-    m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
-    m_pStatusDialog->ui->progressBar->setValue( 0 );
-    m_pStatusDialog->open();
-    //Frames in the export queue?!
-    int totalFrames = 0;
-    for( int i = 0; i < m_exportQueue.size(); i++ )
-    {
-        totalFrames += m_exportQueue.at(i)->cutOut() - m_exportQueue.at(i)->cutIn() + 1;
-    }
 
     //Create folders and build name schemes
     QString pathName = QFileInfo( fileName ).path();
@@ -2884,19 +2992,128 @@ void MainWindow::startExportCdng(QString fileName)
         picAR[2] = 1; picAR[3] = 1;
     }
 
-    //Init DNG data struct
-    dngObject_t * cinemaDng = initDngObject( m_pMlvObject, m_codecProfile - 6, getFramerate(), picAR);
-
     //Render one single frame for raw correction init
     uint32_t frameSize = getMlvWidth( m_pMlvObject ) * getMlvHeight( m_pMlvObject ) * 3;
-    uint16_t * imgBuffer;
+    uint16_t* imgBuffer;
     imgBuffer = ( uint16_t* )malloc( frameSize * sizeof( uint16_t ) );
     getMlvProcessedFrame16( m_pMlvObject, 0, imgBuffer, QThread::idealThreadCount() );
     free( imgBuffer );
 
-    //Output frames loop
-    for( uint32_t frame = m_exportQueue.first()->cutIn() - 1; frame < m_exportQueue.first()->cutOut(); frame++ )
+    std::atomic<unsigned int> exportedFrames{ 0 };
+    std::atomic<unsigned int> exportError{ 0 };
+    std::atomic<unsigned int> errorFrame{ 0 };
+
+    uint32_t start = m_exportQueue.first()->cutIn() - 1;
+    uint32_t end = m_exportQueue.first()->cutOut();
+
+    if( m_pExportedFramesArray )
     {
+        // Count successfully exported frames after resume
+        for( uint32_t frame = start; frame < end; frame++ )
+        {
+            if( m_pExportedFramesArray[frame] ) exportedFrames++;
+        }
+    }
+    else
+    {
+        // Parallel processing requires an array to track exported frames
+        m_pExportedFramesArray = ( uint32_t* )calloc( end, sizeof( uint32_t ));
+
+        // StatusDialog
+        m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
+        m_pStatusDialog->ui->progressBar->setValue( 0 );
+        m_pStatusDialog->open();
+    }
+
+    //Frames in the export queue?!
+    uint32_t totalFrames = 0;
+    for( int i = 0; i < m_exportQueue.size(); i++ )
+    {
+        totalFrames += m_exportQueue.at(i)->cutOut() - m_exportQueue.at(i)->cutIn() + 1;
+    }
+
+    auto updateProgress = [&]() {
+        if( m_pStatusDialog->isPaused() ) return;
+        int done = exportedFrames.load();
+        m_pStatusDialog->ui->progressBar->setValue( done );
+        m_pStatusDialog->totalProgressBar( totalFrames - done );
+        m_pStatusDialog->drawTimeFromToDoFrames( totalFrames - done );
+    };
+
+    // Update immediately
+    updateProgress();
+    qApp->processEvents();
+
+    // Create timer for updating the progress and checking disk space
+    QTimer* progressTimer = new QTimer(this);
+
+    connect(progressTimer, &QTimer::timeout, this, [&]() {
+        updateProgress();
+
+        // Check disk space quietly and set `m_exportAbortPressed = true` if full
+        checkDiskFull( pathName, false );
+    });
+
+    // No need for shorter interval than 500 ms (m_pStatusDialog still depends on qApp->processEvents())
+    progressTimer->start(500);
+
+    /*
+     * Frame cost is mostly uniform, so schedule(static, 1)
+     * could be used to achieve a more even, round-robin
+     * distribution of frames across threads:
+     *
+     * T0 → 0, 4, 8, 12, ...
+     * T1 → 1, 5, 9, 13, ...
+     * T2 → 2, 6, 10, 14, ...
+     * T3 → 3, 7, 11, 15, ...
+     * ...
+     *
+     * However, schedule(dynamic) is used to improve load
+     * balancing in case some frames occasionally take longer
+     * to process or some CPU cores are not fully available.
+     */
+    bool dualIsoProcessing = m_pMlvObject->llrawproc->fix_raw && m_pMlvObject->llrawproc->dual_iso > 0;
+    int idealThreads = QThread::idealThreadCount();
+    if (idealThreads < 1) idealThreads = 4;
+
+    size_t systemRamMB = getMemorySize() / 1024 / 1024;
+    size_t exportRamBudgetMB = systemRamMB / 4; // allow export workers up to 25% of total RAM
+
+    size_t pixels = (size_t)getMlvWidth(m_pMlvObject) * (size_t)getMlvHeight(m_pMlvObject);
+    size_t frameMemMB = dualIsoProcessing
+        ? ((pixels * 48) / (1024 * 1024) + 16)
+        : ((pixels * 6) / (1024 * 1024) + 8);
+
+    int ramSafeThreads = (int)(exportRamBudgetMB / (frameMemMB > 0 ? frameMemMB : 1));
+    int cDngThreads = ramSafeThreads;
+    if (cDngThreads > idealThreads) cDngThreads = idealThreads;
+    if (cDngThreads < 1) cDngThreads = 1;
+
+    if (dualIsoProcessing)
+    {
+        // Cap outer Dual ISO frame workers at 8 (or 4 on <= 8GB RAM machines) to avoid
+        // N x N nested-thread oversubscription with inner amaze/GCD worker threads
+        int dualIsoCap = (systemRamMB <= 8192) ? 4 : 8;
+        if (cDngThreads > dualIsoCap) cDngThreads = dualIsoCap;
+    }
+
+    QElapsedTimer uiTimer;
+    uiTimer.start();
+
+    #pragma omp parallel for schedule(dynamic) num_threads(cDngThreads)
+    for( uint32_t frame = start; frame < end; frame++ )
+    {
+        if( exportError.load() ||
+            m_exportAbortPressed ||
+            m_pStatusDialog->isPaused() ||
+            m_pExportedFramesArray[frame] )
+        {
+            continue;
+        }
+
+        //Init DNG data struct
+        dngObject_t * cinemaDng = initDngObject( m_pMlvObject, m_codecProfile - 6, getFramerate(), picAR);
+
         QString dngName;
         if( m_codecOption == CODEC_CNDG_DEFAULT ) dngName = dngName.append( "%1_%2.dng" )
                                                                                 .arg( fileName )
@@ -2915,49 +3132,117 @@ void MainWindow::startExportCdng(QString fileName)
 #ifdef Q_OS_UNIX
         QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
         properties_fn.append("/mlv-dng-params.txt");
-        if( saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toUtf8().data(), properties_fn.toUtf8().data() ) )
+        int error = saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toUtf8().data(), properties_fn.toUtf8().data() );
 #else
         QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
         properties_fn.append("\\mlv-dng-params.txt");
-        if( saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toLatin1().data(), properties_fn.toLatin1().data() ) )
+        int error = saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toLatin1().data(), properties_fn.toLatin1().data() );
 #endif
+
+        char errBuf[512] = {0};
+        mlv_get_last_error_copy( errBuf, sizeof(errBuf) );
+        if( error || errBuf[0] != '\0' )
         {
-            m_pStatusDialog->close();
-            qApp->processEvents();
-            int ret = QMessageBox::critical( this,
-                                             tr( "MLV App - Export file error" ),
-                                             tr( "Could not save: %1\nHow do you like to proceed?" ).arg( dngName ),
-                                             tr( "Skip frame" ),
-                                             tr( "Abort current export" ),
-                                             tr( "Abort batch export" ),
-                                             0, 2 );
-            if( ret == 2 )
-            {
-                exportAbort();
-            }
-            if( ret > 0 )
-            {
-                break;
-            }
+            exportError = 1;
+            errorFrame = getMlvFrameNumber( m_pMlvObject, frame );
+        }
+        else
+        {
+            exportedFrames++;
+            m_pExportedFramesArray[frame] = 1;
         }
 
-        //Set Status
-        m_pStatusDialog->ui->progressBar->setValue( frame - ( m_exportQueue.first()->cutIn() - 1 ) + 1 );
-        m_pStatusDialog->ui->progressBar->repaint();
-        m_pStatusDialog->drawTimeFromToDoFrames( totalFrames - frame + ( m_exportQueue.first()->cutIn() - 1 ) - 1 );
-        qApp->processEvents();
+        //Free DNG data struct
+        freeDngObject( cinemaDng );
 
-        //Check diskspace
-        checkDiskFull( filePathNr );
-        //Abort pressed? -> End the loop
-        if( m_exportAbortPressed ) break;
+        // Only the main GUI thread (thread 0) processes Qt events, throttled to 100ms
+#ifdef _OPENMP
+        if( omp_get_thread_num() == 0 && uiTimer.elapsed() >= 100 )
+#else
+        if( uiTimer.elapsed() >= 100 )
+#endif
+        {
+            uiTimer.restart();
+            updateProgress();
+            qApp->processEvents();
+        }
     }
 
-    //Free DNG data struct
-    freeDngObject( cinemaDng );
+    // To make progress update nicely to 100%
+    updateProgress();
+    qApp->processEvents();
+
+    // Stop and delete timer
+    progressTimer->stop();
+    progressTimer->deleteLater();
+
+    // Safe to resume
+    m_pStatusDialog->m_isLoopRunning = false;
+
+    // Ignore abort and disk full if done
+    if( exportedFrames.load() == end )
+    {
+        m_exportAbortPressed = false;
+    }
+
+    // Check disk space again after the parallel loop and show dialog if full
+    if( m_exportAbortPressed && checkDiskFull( pathName ) )
+    {
+        exportAbort();
+    }
+    // Show dialog if error occurred
+    else if( exportError.load() )
+    {
+        // Pause time
+        m_pStatusDialog->togglePauseResume( 0 );
+
+        char errDetailBuf[512] = {0};
+        mlv_get_last_error_copy( errDetailBuf, sizeof(errDetailBuf) );
+        QString errDetail = QString::fromUtf8( errDetailBuf );
+        QString errText = errDetail.isEmpty()
+            ? tr( "Error exporting frame %1 from %2 clip.\nHow do you like to proceed?" )
+                .arg( errorFrame.load() )
+                .arg( fileName )
+            : tr( "Error exporting frame %1 from %2 clip:\n%3\n\nHow do you like to proceed?" )
+                .arg( errorFrame.load() )
+                .arg( fileName )
+                .arg( errDetail );
+
+        int abortBatch = QMessageBox::critical(
+            this,
+            tr( "%1 – Export file error" ).arg( APPNAME ),
+            errText,
+            tr( "Abort current export" ),
+            tr( "Abort batch export" ),
+            0, 0
+        );
+
+        // Resume time
+        m_pStatusDialog->togglePauseResume( 1 );
+
+        if( abortBatch )
+        {
+            exportAbort();
+        }
+    }
+    // Confirm export abort
+    else if( m_exportAbortPressed && !confirmAbort() )
+    {
+        // Resume export
+        m_pStatusDialog->togglePauseResume( 2 );
+        return;
+    }
+
+    if( m_pStatusDialog->isPaused() )
+    {
+        return;
+    }
 
     //Enable GUI drawing
     m_dontDraw = false;
+
+    free( m_pExportedFramesArray );
+    m_pExportedFramesArray = NULL;
 
     //Emit Ready-Signal
     emit exportReady();
@@ -2973,6 +3258,7 @@ void MainWindow::startExportMlv(QString fileName)
     m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
     m_pStatusDialog->ui->progressBar->setValue( 0 );
     m_pStatusDialog->open();
+
     //Frames in the export queue?!
     uint32_t totalFrames = 0;
     for( int i = 0; i < m_exportQueue.size(); i++ )
@@ -3020,24 +3306,29 @@ void MainWindow::startExportMlv(QString fileName)
             QFile( pathName ).remove();
 
             ret = QMessageBox::critical( this,
-                                         tr( "MLV App - Export file error" ),
+                                         tr( "%1 – Export file error" ).arg( APPNAME ),
                                          tr( "%1" ).arg( errorMessage ),
                                          tr( "Abort current export" ),
                                          tr( "Abort batch export" ),
-                                         0, 1 );
+                                         0, 0 );
             if( ret ) exportAbort();
             else break;
         }
         else
         {
+            uint32_t framesToDo = totalFrames - frame + ( m_exportQueue.first()->cutIn() - 1 ) - 1;
+
             //Set Status
             m_pStatusDialog->ui->progressBar->setValue( frame - ( m_exportQueue.first()->cutIn() - 1 ) + 1 );
-            m_pStatusDialog->ui->progressBar->repaint();
-            m_pStatusDialog->drawTimeFromToDoFrames( totalFrames - frame + ( m_exportQueue.first()->cutIn() - 1 ) - 1 );
+            m_pStatusDialog->totalProgressBar( framesToDo );
+            m_pStatusDialog->drawTimeFromToDoFrames( framesToDo );
             qApp->processEvents();
         }
+
+        if( m_codecOption == CODEC_MLV_EXTRACT_DF) break;
+
         //Abort pressed? -> End the loop
-        if( m_exportAbortPressed || m_codecOption == CODEC_MLV_EXTRACT_DF) break;
+        if( m_exportAbortPressed && confirmAbort() ) break;
     }
     //Clean up
     if( averagedImage ) free( averagedImage );
@@ -3052,6 +3343,7 @@ void MainWindow::startExportMlv(QString fileName)
 #ifdef Q_OS_MACX
 void MainWindow::startExportAVFoundation(QString fileName)
 {
+    mlv_clear_last_error();
     //Disable GUI drawing
     m_dontDraw = true;
 
@@ -3118,8 +3410,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
     m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
     m_pStatusDialog->ui->progressBar->setValue( 0 );
     m_pStatusDialog->open();
+
     //Frames in the export queue?!
-    int totalFrames = 0;
+    uint32_t totalFrames = 0;
     for( int i = 0; i < m_exportQueue.size(); i++ )
     {
         totalFrames += m_exportQueue.at(i)->cutOut() - m_exportQueue.at(i)->cutIn() + 1;
@@ -3209,13 +3502,39 @@ void MainWindow::startExportAVFoundation(QString fileName)
     uint32_t frameSize = getMlvWidth( m_pMlvObject ) * getMlvHeight( m_pMlvObject ) * 3;
     uint16_t * imgBuffer;
     imgBuffer = ( uint16_t* )malloc( frameSize * sizeof( uint16_t ) );
-    uint16_t * imgBufferScaled;
-    uint8_t * imgBufferScaled8;
+    uint16_t * imgBufferScaled = NULL;
+    uint8_t * imgBufferScaled8 = NULL;
     if( m_codecProfile == CODEC_H264 || m_codecProfile == CODEC_H265_8 ) imgBufferScaled8 = ( uint8_t* )malloc( width * height * 3 * sizeof( uint8_t ) );
     else imgBufferScaled = ( uint16_t* )malloc( width * height * 3 * sizeof( uint16_t ) );
 
+    //Persist scaling pool and resizer across frames when scaled is true
+    std::unique_ptr<avir_scale_thread_pool> p_scaling_pool;
+    std::unique_ptr<avir::CImageResizer<>> p_image_resizer16;
+    std::unique_ptr<avir::CImageResizer<>> p_image_resizer8;
+    avir::CImageResizerVars vars;
+    if( scaled )
+    {
+        p_scaling_pool.reset(new avir_scale_thread_pool());
+        vars.ThreadPool = p_scaling_pool.get();
+        avir::CImageResizerParamsUltra roptions;
+        if( m_codecProfile == CODEC_H264 || m_codecProfile == CODEC_H265_8 )
+        {
+            p_image_resizer8.reset(new avir::CImageResizer<>( 8, 0, roptions ));
+        }
+        else
+        {
+            p_image_resizer16.reset(new avir::CImageResizer<>( 16, 0, roptions ));
+        }
+    }
+
+    uint64_t cutInFrame = m_exportQueue.first()->cutIn() - 1;
+    uint64_t cutOutFrame = m_exportQueue.first()->cutOut();
+
+    QElapsedTimer statusTimer;
+    statusTimer.start();
+
     //Encoder frames
-    for( uint64_t frame = ( m_exportQueue.first()->cutIn() - 1 ); frame < m_exportQueue.first()->cutOut(); frame++ )
+    for( uint64_t frame = cutInFrame; frame < cutOutFrame; frame++ )
     {
         //Get&Encode
         if( m_codecProfile == CODEC_H264 || m_codecProfile == CODEC_H265_8 )
@@ -3223,11 +3542,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
             getMlvProcessedFrame8( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() );
             if( scaled )
             {
-                avir_scale_thread_pool scaling_pool;
-                avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
-                avir::CImageResizerParamsUltra roptions;
-                avir::CImageResizer<> image_resizer( 8, 0, roptions );
-                image_resizer.resizeImage( m_pRawImage,
+                p_image_resizer8->resizeImage( m_pRawImage,
                                            getMlvWidth(m_pMlvObject),
                                            getMlvHeight(m_pMlvObject), 0,
                                            imgBufferScaled8,
@@ -3246,11 +3561,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
             getMlvProcessedFrame16( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() );
             if( scaled )
             {
-                avir_scale_thread_pool scaling_pool;
-                avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
-                avir::CImageResizerParamsUltra roptions;
-                avir::CImageResizer<> image_resizer( 16, 0, roptions );
-                image_resizer.resizeImage( imgBuffer,
+                p_image_resizer16->resizeImage( imgBuffer,
                                            getMlvWidth(m_pMlvObject),
                                            getMlvHeight(m_pMlvObject), 0,
                                            imgBufferScaled,
@@ -3265,16 +3576,37 @@ void MainWindow::startExportAVFoundation(QString fileName)
             }
         }
 
-        //Set Status
-        m_pStatusDialog->ui->progressBar->setValue( frame - ( m_exportQueue.first()->cutIn() - 1 ) + 1 );
-        m_pStatusDialog->ui->progressBar->repaint();
-        m_pStatusDialog->drawTimeFromToDoFrames( totalFrames - frame + ( m_exportQueue.first()->cutIn() - 1 ) - 1 );
-        qApp->processEvents();
+        //Set Status (throttled to ~100ms intervals to keep UI and abort responsive)
+        uint64_t currentProgress = frame - cutInFrame + 1;
+        uint64_t totalClipFrames = cutOutFrame - cutInFrame;
+        if( statusTimer.elapsed() >= 100 || currentProgress == totalClipFrames )
+        {
+            statusTimer.restart();
+            uint32_t framesToDo = totalFrames - frame + ( m_exportQueue.first()->cutIn() - 1 ) - 1;
 
-        //Check diskspace
-        checkDiskFull( fileName );
+            //Set Status
+            m_pStatusDialog->ui->progressBar->setValue( frame - ( m_exportQueue.first()->cutIn() - 1 ) + 1 );
+            m_pStatusDialog->totalProgressBar( framesToDo );
+            m_pStatusDialog->drawTimeFromToDoFrames( framesToDo );
+            qApp->processEvents();
+
+            //Check disk space
+            checkDiskFull( fileName );
+        }
+
+        //Check for allocation failure / error
+        char errBuf[512] = {0};
+        mlv_get_last_error_copy( errBuf, sizeof(errBuf) );
+        if( errBuf[0] != '\0' )
+        {
+            QMessageBox::critical( this, tr( "Export Failed" ), tr( "Memory allocation error:\n\n%1" ).arg( QString::fromUtf8( errBuf ) ) );
+            mlv_clear_last_error();
+            exportAbort();
+            break;
+        }
+
         //Abort pressed? -> End the loop
-        if( m_exportAbortPressed ) break;
+        if( m_exportAbortPressed && confirmAbort() ) break;
     }
 
     //Clean up
@@ -3371,7 +3703,7 @@ void MainWindow::addFileToSession(QString fileName)
     qApp->processEvents();
 }
 
-int MainWindow::askToSaveCurrentSession()
+int MainWindow::askToSaveCurrentSession( void )
 {
     switch( QMessageBox::warning( this,
                                   APPNAME,
@@ -3511,8 +3843,17 @@ void MainWindow::openSession(QString fileNameSession)
                         SESSION_LAST_CLIP->setMark( mark );
 
                         readXmlElementsFromFile( &Rxml, SESSION_LAST_CLIP, versionMasxml );
+
+                        // Exposure correction for Dual ISO previews
+                        const int exposure = SESSION_LAST_CLIP->exposure();
+                        if( SESSION_LAST_CLIP->dualIso() ) SESSION_LAST_CLIP->setExposure( exposure + SESSION_LAST_CLIP->dualIsoEvCorrection() / 4 );
+
                         setSliders( SESSION_LAST_CLIP, false );
                         previewPicture( SESSION_CLIP_COUNT - 1 );
+
+                        // Restore exposure
+                        SESSION_LAST_CLIP->setExposure( exposure );
+
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         m_pModel->setActiveRow( SESSION_CLIP_COUNT - 1 );
                     }
@@ -4107,6 +4448,11 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
             receipt->setDualIso( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoAutoCorrected" ) )
+        {
+            receipt->setDualIsoAutoCorrected( Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoPattern" ) )
         {
             receipt->setDualIsoPattern( Rxml->readElementText().toInt() );
@@ -4380,6 +4726,7 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     xmlWriter->writeTextElement( "deflickerTarget",         QString( "%1" ).arg( receipt->deflickerTarget() ) );
     xmlWriter->writeTextElement( "dualIsoForced",           QString( "%1" ).arg( receipt->dualIsoForced() ) );
     xmlWriter->writeTextElement( "dualIso",                 QString( "%1" ).arg( receipt->dualIso() ) );
+    xmlWriter->writeTextElement( "dualIsoAutoCorrected",    QString( "%1" ).arg( receipt->dualIsoAutoCorrected() ) );
     xmlWriter->writeTextElement( "dualIsoPattern",          QString( "%1" ).arg( receipt->dualIsoPattern() ) );
     xmlWriter->writeTextElement( "dualIsoEvCorrection",     QString( "%1" ).arg( receipt->dualIsoEvCorrection() ) );
     xmlWriter->writeTextElement( "dualIsoBlackDelta",       QString( "%1" ).arg( receipt->dualIsoBlackDelta() ) );
@@ -4457,7 +4804,7 @@ void MainWindow::deleteSession()
         m_pInfoDialog->ui->tableWidget->item( i, 1 )->setText( "–" );
     }
 
-    ui->label_resResolution->setText( "0 x 0 pixels" );
+    ui->label_resResolution->setText( "0 × 0 pixels" );
 
     //Adapt slider to clip and move to position 0
     ui->horizontalSliderPosition->setValue( 0 );
@@ -5203,9 +5550,14 @@ void MainWindow::addClipToExportQueue(int row, QString fileName)
     //A file must be opened once before being able to be exported
     if( GET_RECEIPT( row )->wasNeverLoaded() )
     {
-        m_pStatusDialog->ui->label->setText( "Preparing export..." );
+        m_pStatusDialog->ui->label->setText( tr( "Preparing export…" ) );
         m_pStatusDialog->ui->labelEstimatedTime->setText( "" );
+        m_pStatusDialog->ui->progressBar->setMaximum( 0 );
         m_pStatusDialog->ui->progressBar->setValue( 0 );
+        m_pStatusDialog->ui->totalProgressBar->hide();
+        m_pStatusDialog->ui->pushButtonPause->hide();
+        m_pStatusDialog->layout()->activate();
+        m_pStatusDialog->adjustSize();
         m_pStatusDialog->open();
         if( showFileInEditor( row ) ) return; //Don't add to export queue when corrupted file
         qApp->processEvents();
@@ -5493,31 +5845,38 @@ void MainWindow::paintAudioTrack( void )
 //Draw Zebras, return: 1=under, 2=over, 3=under+over, 0=okay
 uint8_t MainWindow::drawZebras()
 {
+    if (!ui->actionShowZebras->isChecked())
+        return 0;
+
     uint8_t underOver = 0;
-
-    //If option not checked we do nothing
-    if( !ui->actionShowZebras->isChecked() ) return underOver;
-
-    //Get image
     QImage image = m_pGraphicsItem->pixmap().toImage();
-    //Each pixel
-    for( int y = 0; y < image.height(); y++ )
+
+    const int width  = image.width();
+    const int height = image.height();
+
+    for (int y = 0; y < height; ++y)
     {
-        for( int x = 0; x < image.width(); x++ )
+        auto *line = reinterpret_cast<QRgb *>( image.scanLine(y) );
+
+        for (int x = 0; x < width; ++x)
         {
-            QColor pixel = image.pixelColor( x, y );
-            //Overexposed
-            if( pixel.lightness() >= 252 )
+            const QRgb pixel = line[x];
+
+            //Same lightness definition as QColor::lightness()
+            const int r = qRed( pixel );
+            const int g = qGreen( pixel );
+            const int b = qBlue( pixel );
+
+            const int lightness = ( qMax( r, qMax( g, b ) ) + qMin( r, qMin( g, b ) ) + 1 ) >> 1;
+
+            if ( lightness >= 252 )
             {
-                //Set color red
-                image.setPixelColor( x, y, Qt::red );
+                line[x] = qRgb( 255, 0, 0 );
                 underOver |= 0x02;
             }
-            //Underexposed
-            if( pixel.lightness() <= 3 )
+            else if ( lightness <= 3 )
             {
-                //Set color blue
-                image.setPixelColor( x, y, Qt::blue );
+                line[x] = qRgb( 0, 0, 255 );
                 underOver |= 0x01;
             }
         }
@@ -5743,6 +6102,8 @@ void MainWindow::setToolButtonDualIsoInterpolation(int index)
         break;
     case 1: ui->toolButtonDualIsoInterpolationMean->setChecked( true );
         break;
+    case 2: ui->toolButtonDualIsoInterpolationRCD->setChecked( true );
+        break;
     default: break;
     }
     if( actualize ) toolButtonDualIsoInterpolationChanged();
@@ -5907,7 +6268,8 @@ int MainWindow::toolButtonDualIsoCurrentIndex()
 int MainWindow::toolButtonDualIsoInterpolationCurrentIndex()
 {
     if( ui->toolButtonDualIsoInterpolationAmaze->isChecked() ) return 0;
-    else return 1;
+    if( ui->toolButtonDualIsoInterpolationMean->isChecked() ) return 1;
+    else return 2;
 }
 
 //Get toolbutton index of dual iso alias map
@@ -5972,7 +6334,7 @@ void MainWindow::on_actionAbout_triggered()
                                    .arg( pic ) //1
                                    .arg( APPNAME ) //2
                                    .arg( VERSION ) //3
-                                   .arg( "by Ilia3101, bouncyball, Danne, dfort, orfeas-a, tlenke, fijha & masc." ) //4
+                                   .arg( "by Ilia3101, bouncyball, Danne, dfort, orfeas-a, tlenke, fijha, faizanhashmi123 & masc." ) //4
                                    .arg( "https://github.com/ilia3101/MLV-App" ) //5
                                    .arg( "https://github.com/Jorgen-VikingGod" ) //6
                                    .arg( "http://www.doublejdesign.co.uk/" ) //7
@@ -6396,7 +6758,7 @@ void MainWindow::on_horizontalSliderDualIsoEvCorrection_valueChanged(int positio
     else
     {
         if( m_frameStillDrawing ) return;
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;        
+        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
     }
 
     if( !m_fileLoaded ) return;
@@ -6420,7 +6782,7 @@ void MainWindow::on_horizontalSliderDualIsoBlackDelta_valueChanged(int position)
     else
     {
         if( m_frameStillDrawing ) return;
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;        
+        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
     }
 
     if( !m_fileLoaded ) return;
@@ -6747,7 +7109,7 @@ void MainWindow::on_horizontalSliderDualIsoEvCorrection_doubleClicked()
 
 void MainWindow::on_horizontalSliderDualIsoBlackDelta_doubleClicked()
 {
-    on_horizontalSliderDualIsoBlackDelta_valueChanged( -1 );    
+    on_horizontalSliderDualIsoBlackDelta_valueChanged( -1 );
 }
 
 void MainWindow::on_horizontalSliderTone_doubleClicked()
@@ -6921,7 +7283,7 @@ void MainWindow::on_actionExport_triggered()
      && !isExportSequence() )
     {
         //File Dialog
-        QString fileName = QFileDialog::getSaveFileName( this, tr("Export..."),
+        QString fileName = QFileDialog::getSaveFileName( this, tr("Export…"),
                                                         saveFileName,
                                                         fileType );
 
@@ -6962,7 +7324,7 @@ void MainWindow::on_actionExport_triggered()
                 fileName.prepend( "/" );
                 fileName.prepend( folderName );
 
-                if( QDir( fileName ).exists() ) overwriteList.append( fileName.append( "/..." ) );
+                if( QDir( fileName ).exists() ) overwriteList.append( fileName.append( "/…" ) );
             }
             //Clips
             else
@@ -7260,7 +7622,7 @@ void MainWindow::resultingResolution( void )
     if( !SESSION_CLIP_COUNT ) return;
     int x = getMlvWidth( m_pMlvObject ) * getHorizontalStretchFactor( false );
     int y = getMlvHeight( m_pMlvObject ) * getVerticalStretchFactor( false );
-    ui->label_resResolution->setText( QString( "%1 x %2 pixels" ).arg(x).arg(y) );
+    ui->label_resResolution->setText( QString( "%1 × %2 pixels" ).arg( x ).arg( y ) );
 }
 
 //Is the current export setting set to sequnce?
@@ -7825,7 +8187,7 @@ void MainWindow::deleteFileFromSession( void )
     //Ask for options
     QMessageBox msg;
     msg.setIcon( QMessageBox::Question );
-    msg.setWindowTitle( tr( "%1 - Remove clip" ).arg( APPNAME ) );
+    msg.setWindowTitle( tr( "%1 – Remove clip" ).arg( APPNAME ) );
     msg.setText( tr( "Remove clip from session, or delete clip from disk?" ) );
     msg.addButton(tr("Remove"), QMessageBox::ApplyRole);
     QPushButton *deleteButton = msg.addButton(tr("Delete from Disk"), QMessageBox::ActionRole);
@@ -7858,14 +8220,14 @@ void MainWindow::deleteFileFromSession( void )
             freeMlvObject( m_pMlvObject );
             m_pMlvObject = initMlvObject();
 #endif
-            if( MoveToTrash( GET_RECEIPT(row)->fileName() ) ) QMessageBox::critical( this, tr( "%1 - Delete clip from disk" ).arg( APPNAME ), tr( "Delete clip failed!" ) );
+            if( MoveToTrash( GET_RECEIPT(row)->fileName() ) ) QMessageBox::critical( this, tr( "%1 – Delete clip from disk" ).arg( APPNAME ), tr( "Delete clip failed!" ) );
             //MAPP
             QString mappName = GET_RECEIPT(row)->fileName();
             mappName.chop( 4 );
             mappName.append( ".MAPP" );
             if( QFileInfo( mappName ).exists() )
             {
-                if( MoveToTrash( mappName ) ) QMessageBox::critical( this, tr( "%1 - Delete MAPP file from disk" ).arg( APPNAME ), tr( "Delete MAPP file failed!" ) );
+                if( MoveToTrash( mappName ) ) QMessageBox::critical( this, tr( "%1 – Delete MAPP file from disk" ).arg( APPNAME ), tr( "Delete MAPP file failed!" ) );
             }
             //M00..M99
             mappName.chop( 1 );
@@ -7875,7 +8237,7 @@ void MainWindow::deleteFileFromSession( void )
                 mappName.append( QString( "%1" ).arg( nr, 2, 10, QChar( '0' ) ) );
                 if( QFileInfo( mappName ).exists() )
                 {
-                    if( MoveToTrash( mappName ) ) QMessageBox::critical( this, tr( "%1 - Delete M%2 file from disk" ).arg( APPNAME ).arg( nr, 2, 10, QChar( '0' ) ), tr( "Delete M%1 file failed!" ).arg( nr, 2, 10, QChar( '0' ) ) );
+                    if( MoveToTrash( mappName ) ) QMessageBox::critical( this, tr( "%1 – Delete M%2 file from disk" ).arg( APPNAME ).arg( nr, 2, 10, QChar( '0' ) ), tr( "Delete M%1 file failed!" ).arg( nr, 2, 10, QChar( '0' ) ) );
                 }
                 else
                 {
@@ -8529,6 +8891,7 @@ void MainWindow::exportHandler( void )
     static bool exportRunning = false;
     static int numberOfJobs = 1;
     static int jobNumber = 0;
+
     //Was started?
     if( exportRunning )
     {
@@ -8543,22 +8906,38 @@ void MainWindow::exportHandler( void )
     {
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
-        m_exportAbortPressed = false;
         jobNumber = 0;
-        int totalFrames = 0;
+
+        uint32_t totalFrames = 0;
         for( int i = 0; i < numberOfJobs; i++ )
         {
             totalFrames += m_exportQueue.at(i)->cutOut() - m_exportQueue.at(i)->cutIn() + 1;
         }
-        m_pStatusDialog->setTotalFrames( totalFrames );
-        m_pStatusDialog->startExportTime();
+
+        m_pStatusDialog->exportStart( numberOfJobs, totalFrames );
     }
+
+    // Resume export connection
+    static QMetaObject::Connection resumeExport;
+    if( resumeExport ) disconnect( resumeExport );
+
     //Are there jobs?
     if( !m_exportQueue.empty() )
     {
+        // Check disk space before export
+        if( checkDiskFull( m_exportQueue.first()->exportFileName() ) )
+        {
+            exportAbort();
+            emit exportReady();
+            return;
+        }
+
+        m_exportAbortPressed = false;
+
         //Next job!
         exportRunning = true;
         jobNumber++;
+
         //Open file and settings
         if( openMlv( m_exportQueue.first()->fileName() ) )
         {
@@ -8566,19 +8945,49 @@ void MainWindow::exportHandler( void )
             emit exportReady();
             return;
         }
+
         //Set sliders to receipt
         setSliders( m_exportQueue.first(), false );
+
+        // Get codec name for label in StatusDialog
+        ExportSettingsDialog *pExportSettings = new ExportSettingsDialog( this, m_pScripting );
+        QString codecName = pExportSettings->encoderSettingString( m_codecProfile );
+        delete pExportSettings;
+
+        if( !codecName.isEmpty() )
+        {
+            codecName = QString( " – %1" ).arg( codecName );
+        }
+
         //Fill label in StatusDialog
-        m_pStatusDialog->ui->label->setText( tr( "%1/%2 - %3" )
-                                             .arg( jobNumber )
-                                             .arg( numberOfJobs )
-                                             .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() ) );
+        m_pStatusDialog->ui->label->setText(
+            tr( "Exporting – %1/%2 – %3%4" )
+                .arg( jobNumber )
+                .arg( numberOfJobs )
+                .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() )
+                .arg( codecName )
+        );
+
+        m_pStatusDialog->setJobFrames( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
+
+        if( m_pExportedFramesArray )
+        {
+            free( m_pExportedFramesArray );
+            m_pExportedFramesArray = NULL;
+        }
 
         //Start it, raw/rendered
         if( m_codecProfile == CODEC_CDNG
          || m_codecProfile == CODEC_CDNG_LOSSLESS
          || m_codecProfile == CODEC_CDNG_FAST )
         {
+            m_pStatusDialog->ui->pushButtonPause->show();
+
+            // Resume export connection
+            resumeExport = connect(m_pStatusDialog, &StatusDialog::resumePressed, this, [&]() {
+                startExportCdng( m_exportQueue.first()->exportFileName() );
+            });
+
             //raw output
             startExportCdng( m_exportQueue.first()->exportFileName() );
         }
@@ -8611,6 +9020,8 @@ void MainWindow::exportHandler( void )
     {
         //Hide Status Dialog
         m_pStatusDialog->close();
+        qApp->processEvents();
+
         //Open last file which was opened before export
         openMlv( GET_RECEIPT( m_lastClipBeforeExport )->fileName() );
         setSliders( GET_RECEIPT( m_lastClipBeforeExport ), false );
@@ -8624,11 +9035,28 @@ void MainWindow::exportHandler( void )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
+
             if( ui->actionNotificationExportFinished->isChecked() )
-                QMessageBox::information( this, tr( "Export" ), tr( "Export is ready." ) );
+            {
+                QString elapsedTimeString = m_pStatusDialog->getElapsedTimeString();
+                QString message;
+
+                if( elapsedTimeString == QString( "00:00:00" ) )
+                {
+                    message = tr( "Export is finished." );
+                }
+                else
+                {
+                    message = tr( "Export finished in %1." ).arg( elapsedTimeString );
+                }
+
+                QMessageBox::information( this, tr( "Export" ), message );
+            }
         }
         else if( ui->actionNotificationExportFinished->isChecked() )
-            QMessageBox::information( this, tr( "Export" ), tr( "Export aborted." ) );
+        {
+            QMessageBox::information( this, tr( "Export" ), tr( "Export was aborted." ) );
+        }
 
         //Caching is in which state? Set it!
         if( ui->actionCaching->isChecked() ) on_actionCaching_triggered();
@@ -8713,8 +9141,8 @@ void MainWindow::toolButtonBadPixelsChanged( void )
     ui->toolButtonBadPixelsCrosshairEnable->setVisible( index >= 3 );
     ui->toolButtonBadPixelsSearchMethodNormal->setVisible( index < 3 );
     ui->toolButtonBadPixelsSearchMethodAggressive->setVisible( index < 3 );
-    if( index < 3 ) ui->FocusPixelsInterpolationMethodLabel_2->setText( "Search Method" );
-    else ui->FocusPixelsInterpolationMethodLabel_2->setText( "Edit" );
+    if( index < 3 ) ui->FocusPixelsInterpolationMethodLabel_2->setText( tr( "Search Method" ) );
+    else ui->FocusPixelsInterpolationMethodLabel_2->setText( tr( "Edit" ) );
 
     llrpResetBpmStatus(m_pMlvObject);
     resetMlvCache( m_pMlvObject );
@@ -9063,6 +9491,9 @@ void MainWindow::on_checkBoxRawFixEnable_clicked(bool checked)
 {
     //Set llrawproc en-/disable here
     llrpSetFixRawMode( m_pMlvObject, (int)checked );
+    //Ensure some processing inside raw_processing.c is also disabled for Dual ISO when unchecked
+    llrpSetDualIsoMode( m_pMlvObject, (int)( checked && toolButtonDualIsoCurrentIndex() ) );
+
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
@@ -9205,13 +9636,13 @@ void MainWindow::on_checkBoxVidstabTripod_toggled(bool checked)
 void MainWindow::on_toolButtonDeleteBpm_clicked()
 {
     if( !m_fileLoaded ) return;
-    if( QMessageBox::warning( this, tr( "%1 - Remove bad pixel map" ).arg( APPNAME ), tr( "Delete bad pixel map from disk?" ), tr( "Delete from Disk" ), tr( "Abort" ) ) )
+    if( QMessageBox::warning( this, tr( "%1 – Remove bad pixel map" ).arg( APPNAME ), tr( "Delete bad pixel map from disk?" ), tr( "Delete from Disk" ), tr( "Abort" ) ) )
     {
         return;
     }
     if( BadPixelFileHandler::deleteCurrentMap( m_pMlvObject ) )
     {
-        QMessageBox::critical( this, tr( "%1 - Delete bad pixel map from disk" ).arg( APPNAME ), tr( "Delete bad pixel map failed!" ) );
+        QMessageBox::critical( this, tr( "%1 – Delete bad pixel map from disk" ).arg( APPNAME ), tr( "Delete bad pixel map failed!" ) );
         return;
     }
     //Prepare crosses for bad pixel map
@@ -9524,6 +9955,17 @@ void MainWindow::on_groupBoxTransformation_toggled(bool arg1)
 }
 
 //Abort pressed while exporting
+void MainWindow::exportAbortPressed( void )
+{
+    m_exportAbortPressed = true;
+
+    if( m_pStatusDialog->isPaused() && confirmAbort() )
+    {
+        emit exportReady();
+    }
+}
+
+//Abort export and clear queue
 void MainWindow::exportAbort( void )
 {
     m_exportAbortPressed = true;
@@ -9697,7 +10139,7 @@ void MainWindow::drawFrameReady()
             ui->labelScope->setScope( m_pRawImage, getMlvWidth(m_pMlvObject), getMlvHeight(m_pMlvObject), under, over, ScopesLabel::ScopeVectorScope );
         }
     }
-    
+
     //Drawing ready, next frame can be rendered
     m_frameStillDrawing = false;
 
@@ -10321,7 +10763,7 @@ void MainWindow::on_toolButtonDarkFrameSubtractionFile_clicked()
     if( !QDir( path ).exists() ) path = QDir::homePath();
 
     //Open File Dialog
-    QString fileName = QFileDialog::getOpenFileName( this, tr("Open one or more MLV..."),
+    QString fileName = QFileDialog::getOpenFileName( this, tr("Open one or more MLV…"),
                                                     path,
                                                     tr("Magic Lantern Video (*.mlv *.MLV)") );
 
@@ -10348,7 +10790,7 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
         if( ret )
         {
             QMessageBox::critical( this, tr( "Error" ), tr( "%1" ).arg( errorMessage ), QMessageBox::Cancel, QMessageBox::Cancel );
-            ui->lineEditDarkFrameFile->setText( "No file selected" );
+            ui->lineEditDarkFrameFile->setText( tr( "No file selected" ) );
             return;
         }
         else if( !ret && errorMessage[0] )
@@ -10401,7 +10843,7 @@ void MainWindow::on_toolButtonLoadLut_clicked()
     if( !QDir( path ).exists() ) path = QDir::homePath();
 
     //Open File Dialog
-    QString fileName = QFileDialog::getOpenFileName( this, tr("Open cube LUT (*.cube)..."),
+    QString fileName = QFileDialog::getOpenFileName( this, tr("Open cube LUT (*.cube)…"),
                                                     path,
                                                     tr("Cube LUT (*.cube *.CUBE)") );
 
@@ -10537,10 +10979,14 @@ void MainWindow::on_actionCreateAllMappFilesNow_triggered()
     setEnabled( false );
 
     m_pStatusDialog->setEnabled( true );
-    m_pStatusDialog->ui->label->setText( "Creating MAPP files..." );
+    m_pStatusDialog->ui->label->setText( tr( "Creating MAPP files…" ) );
     m_pStatusDialog->ui->labelEstimatedTime->setText( "" );
     m_pStatusDialog->ui->progressBar->setValue( 0 );
-    m_pStatusDialog->ui->pushButtonAbort->setVisible( false );
+    m_pStatusDialog->ui->totalProgressBar->hide();
+    m_pStatusDialog->ui->pushButtonPause->hide();
+    m_pStatusDialog->ui->pushButtonAbort->hide();
+    m_pStatusDialog->layout()->activate();
+    m_pStatusDialog->adjustSize();
     m_pStatusDialog->open();
 
     //Open all clips
@@ -11107,15 +11553,24 @@ void MainWindow::listViewSessionUpdate()
 }
 
 //Check if disk nearly full
-void MainWindow::checkDiskFull(QString path)
+bool MainWindow::checkDiskFull(QString path, bool showDialog)
 {
     QStorageInfo disk = QStorageInfo( QFileInfo( path ).path() );
+
     //qDebug() << QFileInfo( path ).path() << "availableSize:" << disk.bytesAvailable()/1024/1024 << "MB";
     if( 20 > disk.bytesAvailable()/1024/1024 )
     {
-        QMessageBox::warning( this, APPNAME, tr( "Disk full. Export aborted." ) );
         m_exportAbortPressed = true;
+
+        if( showDialog )
+        {
+            QMessageBox::warning( this, APPNAME, tr( "Disk is full. Export was aborted." ) );
+        }
+
+        return true;
     }
+
+    return false;
 }
 
 //Changed the transfer function text
