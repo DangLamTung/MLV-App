@@ -49,6 +49,9 @@
 #define getMlvLens(video) (video)->LENS.lensName
 #define getMlvCamera(video) (video)->IDNT.cameraName
 #define getMlvCameraModel(video) (video)->IDNT.cameraModel
+
+/* Magic Lantern records the gains auto WB applied on these (EOS M6 II, EOS R8) */
+#define isMlvAwbGainsCamera(model) ((model) == 0x80000811 || (model) == 0x80000487)
 #define getMlvCameraSerial(video) (video)->IDNT.cameraSerial
 #define getMlvLensSerial(video) (video)->LENS.lensSerial
 #define getMlvCameraSerial(video) (video)->IDNT.cameraSerial

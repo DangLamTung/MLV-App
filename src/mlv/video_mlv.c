@@ -118,6 +118,14 @@ void mlv_clear_last_error(void)
 #define FMT_SIZE "%zu"
 #endif
 
+/* EOS R8 clips up to December 2026 hold the full year and month 1-12 */
+static void fixRtciDate(mlv_rtci_hdr_t * rtci)
+{
+    if (rtci->tm_year < 1900) return;
+    rtci->tm_year -= 1900;
+    if (rtci->tm_mon) rtci->tm_mon -= 1;
+}
+
 static int seek_to_next_known_block(FILE * in_file)
 {
     uint64_t read_ahead_size = 128 * 1024 * 1024;
@@ -1270,6 +1278,7 @@ static int load_mapp(mlvObject_t * video)
     ret += fread(&(video->LENS), sizeof(mlv_lens_hdr_t), 1, mappf);
     ret += fread(&(video->ELNS), sizeof(mlv_elns_hdr_t), 1, mappf);
     ret += fread(&(video->RTCI), sizeof(mlv_rtci_hdr_t), 1, mappf);
+    fixRtciDate(&video->RTCI);
     ret += fread(&(video->WBAL), sizeof(mlv_wbal_hdr_t), 1, mappf);
     ret += fread(&(video->STYL), sizeof(mlv_styl_hdr_t), 1, mappf);
     ret += fread(&(video->WAVI), sizeof(mlv_wavi_hdr_t), 1, mappf);
@@ -2727,6 +2736,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if( !rtci_read )
                 {
                     fread_err &= fread(&video->RTCI, sizeof(mlv_rtci_hdr_t), 1, video->file[i]);
+                    fixRtciDate(&video->RTCI);
                     rtci_read = 1; //read only first one
                 }
             }

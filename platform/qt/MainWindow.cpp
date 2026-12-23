@@ -10424,10 +10424,10 @@ void MainWindow::setWhiteBalanceFromMlv(ReceiptSettings *sliders)
     switch( getMlvWbMode( m_pMlvObject ) )
     {
     case 0: //Auto - use default, unless the camera recorded its AWB result
-        //Magic Lantern on the EOS M6 II records the gains auto WB applied
+        //Magic Lantern on the EOS M6 II and R8 records the gains auto WB applied
         //(and their colour temperature); other cameras record the Kelvin
         //setting and custom WB gains, unrelated to AWB
-        if( getMlvCameraModel( m_pMlvObject ) == 0x80000811 )
+        if( isMlvAwbGainsCamera( getMlvCameraModel( m_pMlvObject ) ) )
         {
             int temp, tint;
             if( getMlvWhiteBalanceFromGains( m_pMlvObject, &temp, &tint ) )

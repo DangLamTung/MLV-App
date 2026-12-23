@@ -255,7 +255,10 @@ static void kelvin_green_to_multipliers(double temperature, double green, double
 
 static void get_white_balance(mlv_wbal_hdr_t wbal_hdr, int32_t *wbal, uint32_t cam_id)
 {
-    if(wbal_hdr.wb_mode == WB_CUSTOM)
+    int auto_gains = wbal_hdr.wb_mode == WB_AUTO && isMlvAwbGainsCamera(cam_id)
+                     && wbal_hdr.wbgain_r && wbal_hdr.wbgain_g && wbal_hdr.wbgain_b;
+
+    if(wbal_hdr.wb_mode == WB_CUSTOM || auto_gains)
     {
         wbal[0] = wbal_hdr.wbgain_r; wbal[1] = wbal_hdr.wbgain_g;
         wbal[2] = wbal_hdr.wbgain_g; wbal[3] = wbal_hdr.wbgain_g;
@@ -269,7 +272,7 @@ static void get_white_balance(mlv_wbal_hdr_t wbal_hdr, int32_t *wbal, uint32_t c
         //TODO: G/M shift, not sure how this relates to "green" parameter
         if(wbal_hdr.wb_mode == WB_AUTO || wbal_hdr.wb_mode == WB_KELVIN)
         {
-            kelvin = wbal_hdr.kelvin;
+            if(wbal_hdr.kelvin) kelvin = wbal_hdr.kelvin;
         }
         else if(wbal_hdr.wb_mode == WB_SUNNY)
         {
