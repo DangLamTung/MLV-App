@@ -3073,6 +3073,13 @@ preview_out:
 
 void setMlvLosslessBpp(mlvObject_t * video)
 {
+    /* .CRM: the recorded depth. The decoder may give the values a larger scale (12-bit data as 14-bit) */
+    if (isMlvCrm(video))
+    {
+        video->lossless_bpp = video->crm_cmp1[24];
+        return;
+    }
+
     /* Calculate imaginary bit depth for restricted lossledd raw data */
     video->lossless_bpp = ceil( log2( getMlvWhiteLevel(video) - getMlvBlackLevel(video) ) );
 }
