@@ -21,20 +21,39 @@
 #define getMlvFrames(video) (video)->frames
 #define getMlvBitdepth(video) (video)->RAWI.raw_info.bits_per_pixel
 #define getMlvCompression(video) \
-    (((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_JPEG2K)   ? "JPEG2000" : \
+    (isMlvCrx(video)                                            ? \
+        ((video)->crx_levels == 0 ? "CRX lossless" : \
+         (video)->crx_levels > 0  ? "CRX lossy (C-RAW)" : "CRX") : \
+     ((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_JPEG2K)   ? "JPEG2000" : \
      ((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)     ? "Lossless"  : \
      "Uncompressed")
 #define isMlvLj92(video)      (((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? 1 : 0)
 #define isMlvJpeg2000(video)  (((video)->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_JPEG2K) ? 1 : 0)
+/* frames are CRXV records (EOS R8, EOS R): that bit without FLAG_CRX */
+#define isMlvCrxv(video) \
+    ((((video)->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRXV)) == MLV_VIDEO_CLASS_FLAG_CRXV) ? 1 : 0)
+/* any CRX clip: bare samples (EOS M6 II) or CRXV records */
+#define isMlvCrx(video) \
+    (((video)->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRXV)) ? 1 : 0)
+/* a .CRM file: the frames are CRX samples without any MLV block around them */
+#define isMlvCrm(video) ((video)->crm_cmp1 != NULL)
+/* CRX decoder setup (crx_decode_frame): Canon's full-raw encodes or mlv_lite's own */
+#define crxCfaLayout(videoClass) (((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_FULL) ? 0 : 1)
+#define crxEncType(videoClass)   ((((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_FULL) && \
+                                   !((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_ENC0)) ? 3 : 0)
 #define isMlvCompressed(video) \
     (((video)->MLVI.videoClass & \
-      (MLV_VIDEO_CLASS_FLAG_LJ92 | MLV_VIDEO_CLASS_FLAG_JPEG2K)) ? 1 : 0)
+      (MLV_VIDEO_CLASS_FLAG_LJ92 | MLV_VIDEO_CLASS_FLAG_JPEG2K | \
+       MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRXV)) ? 1 : 0)
 #define getMlvFramerate(video) (video)->frame_rate
 #define getMlvFramerateOrig(video) (double)(video->MLVI.sourceFpsNom / (double)video->MLVI.sourceFpsDenom)
 #define getMlvFrameNumber(video, frame_index) (video)->video_index[(frame_index)].frame_number
 #define getMlvLens(video) (video)->LENS.lensName
 #define getMlvCamera(video) (video)->IDNT.cameraName
 #define getMlvCameraModel(video) (video)->IDNT.cameraModel
+
+/* Magic Lantern records the gains auto WB applied on these (EOS M6 II, EOS R8) */
+#define isMlvAwbGainsCamera(model) ((model) == 0x80000811 || (model) == 0x80000487)
 #define getMlvCameraSerial(video) (video)->IDNT.cameraSerial
 #define getMlvLensSerial(video) (video)->LENS.lensSerial
 #define getMlvCameraSerial(video) (video)->IDNT.cameraSerial

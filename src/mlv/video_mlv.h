@@ -18,6 +18,10 @@ mlvObject_t * initMlvObjectWithMcrawClip(char * mlvPath, int preview, int * err,
 /* Initialises an MLV object. That's all you need to know */
 mlvObject_t * initMlvObject();
 
+/* Decodes the stored data of one frame of a CRX clip (isMlvCrx) to unpacked
+ * 16 bit Bayer data. Returns 0 on success */
+int decodeMlvCrxFrame(mlvObject_t * video, const uint8_t * data, uint32_t size, uint16_t * unpacked_frame);
+
 /* Prints everything you'll ever need to know */
 void printMlvInfo(mlvObject_t * video);
 
@@ -60,6 +64,7 @@ void setMlvRawCacheLimitFrames(mlvObject_t * video, uint64_t frameLimit);
 void setMlvProcessing(mlvObject_t * video, processingObject_t * processing);
 /* Function for WB Picker */
 void findMlvWhiteBalance(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
+int getMlvWhiteBalanceFromGains(mlvObject_t * video, int *wbTemp, int *wbTint);
 
 /* Functions for getting processed MLV frames - uses the 'processing' module,
  * Avalible in 8 and 16 bit! Neither is faster as processing for both is done in 16 bit,

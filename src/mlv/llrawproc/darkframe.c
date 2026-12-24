@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "darkframe.h"
+#include "../macros.h"
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
@@ -106,10 +107,10 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
         return ret;
     }
 
-    /* if lossless MLV return error */
-    if(df_mlv.MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
+    /* if compressed MLV return error (the frame is read as packed raw below) */
+    if(isMlvCompressed(&df_mlv))
     {
-        sprintf(err_msg, "Can not use lossless MLV as a dark frame:\n\n%s", video->llrawproc->dark_frame_filename);
+        sprintf(err_msg, "Can not use compressed MLV as a dark frame:\n\n%s", video->llrawproc->dark_frame_filename);
 #ifndef STDOUT_SILENT
         printf("DF: %s\n", err_msg);
 #endif

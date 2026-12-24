@@ -34,6 +34,22 @@
 #define MLV_VIDEO_CLASS_FLAG_DELTA      0x40
 #define MLV_VIDEO_CLASS_FLAG_LJ92       0x20
 #define MLV_VIDEO_CLASS_FLAG_JPEG2K     0x10
+/* 0x200 was PACK_LSB (early M6 II takes, LSB-first bit order); no longer read */
+/* Each frame is one CRX sample (Canon's CR3 raw codec, single tile,
+ * lossless), recorded by mlv_lite on DIGIC 8; see src/mlv/crx */
+#define MLV_VIDEO_CLASS_FLAG_CRX        0x400
+/* with FLAG_CRX: the frames come from Canon's full-raw encoder setup (M6 II
+ * RAW burst pre-shooting): decorrelated planes (CMP1 encType 3), RGGB plane
+ * order (cfaLayout 0), possibly several tiles */
+#define MLV_VIDEO_CLASS_FLAG_CRX_FULL   0x800
+/* with FLAG_CRX_FULL: Canon's full-raw *lossless* encoder (its RAW stills'
+ * one; mlv_lite 1:1 lossless takes): equal tiles, cfaLayout 0 as FULL, but
+ * encType 0 and no wavelet levels */
+#define MLV_VIDEO_CLASS_FLAG_CRX_ENC0   0x1000
+/* the same bit *without* FLAG_CRX: each frame is a CRXV record, i.e. the CRX
+ * sample in 64-byte aligned pieces together with Canon's own CMP1 header
+ * (mlv_lite on the EOS R8, raw video on the EOS R); see crx_decode_crxv() */
+#define MLV_VIDEO_CLASS_FLAG_CRXV       0x1000
 
 #define MLV_AUDIO_CLASS_FLAG_LZMA       0x80
 

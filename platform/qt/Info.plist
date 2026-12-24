@@ -11,6 +11,8 @@
             <array>
                 <string>mlv</string>
                 <string>MLV</string>
+                <string>crm</string>
+                <string>CRM</string>
             </array>
             <key>CFBundleTypeIconFile</key>
             <string>MLV.icns</string>
