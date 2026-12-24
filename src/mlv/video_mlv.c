@@ -23,6 +23,7 @@
 #include "crx/crx_decoder.h"
 #include "llrawproc/llrawproc.h"
 #include "mcraw/mcraw.h"
+#include "crm/crm_file.h"
 
 /* Debayering module */
 #include "../debayer/debayer.h"
@@ -257,6 +258,13 @@ int decodeMlvCrxFrame(mlvObject_t * video, const uint8_t * data, uint32_t size, 
     int height = video->RAWI.yRes;
     int bitdepth = video->RAWI.raw_info.bits_per_pixel;
 
+    /* .CRM: one header for the whole clip */
+    if (isMlvCrm(video))
+    {
+        return crx_decode_cmp1(video->crm_cmp1, video->crm_cmp1_size, data, size,
+                               width, height, bitdepth, unpacked_frame);
+    }
+
     /* CRXV records say themselves how they were encoded */
     if (isMlvCrxv(video)) return crx_decode_crxv(data, size, width, height, bitdepth, unpacked_frame);
 
@@ -384,7 +392,7 @@ int getMlvRawFrameUint16(mlvObject_t * video, uint64_t frameIndex, uint16_t * un
     }
     else
     {
-        if (fread(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, file) != 1)
+        if (!isMlvCrm(video) && fread(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, file) != 1)
         {
             DEBUG( printf("Frame header read error\n"); )
             free(raw_frame);
@@ -1089,6 +1097,7 @@ void freeMlvObject(mlvObject_t * video)
     if(video->cache_memory_block) free(video->cache_memory_block);
     if(video->path) free(video->path);
     if(video->linearise_lut) free(video->linearise_lut);
+    if(video->crm_cmp1) free(video->crm_cmp1);
     freeLLRawProcObject(video);
 
     /* Mutex things here... */
@@ -1464,6 +1473,13 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
         || export_mode == MLV_JP2K_VERYHIGH
         || export_mode == MLV_JP2K_VISULOSSLESS;
     int is_lossy = is_jp2k;
+
+    if(isMlvCrm(video))
+    {
+        sprintf(error_message, "A CRM file can't be saved as MLV:  %s\nExport DNG or video instead", video->path);
+        DEBUG( printf("\n%s\n", error_message); )
+        return 1;
+    }
 
     if(export_mode == MLV_DF_INT && !video->DARK.blockType[0])
     {
@@ -2490,6 +2506,110 @@ static int crx_probe_levels(mlvObject_t * video)
     return -1;
 }
 
+/* Fills the MLV headers and the frame index from a .CRM file (video only).
+ * The frames are treated like those of a CRXV clip, see decodeMlvCrxFrame() */
+static int read_crm_clip(mlvObject_t * video, char * error_message)
+{
+    crm_file_t crm;
+    if (crm_read(video->file[0], &crm, error_message, 200)) return MLV_ERR_INVALID;
+
+    int bits = crx_cmp1_bits(crm.cmp1, crm.cmp1_size);
+    if (bits < 0 || !crm.width || !crm.height || crm.width > 16384 || crm.height > 16384)
+    {
+        sprintf(error_message, "This kind of CRM file is not supported");
+        crm_free(&crm);
+        return MLV_ERR_INVALID;
+    }
+
+    video->crm_cmp1 = (uint8_t *)malloc(crm.cmp1_size);
+    video->video_index = (frame_index_t *)calloc(crm.frames, sizeof(frame_index_t));
+    if (!video->crm_cmp1 || !video->video_index)
+    {
+        sprintf(error_message, "Not enough memory to open the CRM file");
+        crm_free(&crm);
+        return MLV_ERR_INVALID;
+    }
+    memcpy(video->crm_cmp1, crm.cmp1, crm.cmp1_size);
+    video->crm_cmp1_size = crm.cmp1_size;
+
+    video->frames = crm.frames;
+    for (uint32_t i = 0; i < crm.frames; i++)
+    {
+        video->video_index[i].frame_type   = 1;
+        video->video_index[i].chunk_num    = 0;
+        video->video_index[i].frame_size   = crm.size[i];
+        video->video_index[i].frame_offset = crm.offset[i];
+        video->video_index[i].block_offset = crm.offset[i];
+        video->video_index[i].frame_number = i;
+        video->video_index[i].frame_time   = (uint64_t)i * 1000000 * crm.fps_denom / crm.fps_nom;
+    }
+
+    memcpy(video->MLVI.fileMagic, "MLVI", 4);
+    video->MLVI.blockSize       = sizeof(mlv_file_hdr_t);
+    video->MLVI.videoClass      = MLV_VIDEO_CLASS_RAW | MLV_VIDEO_CLASS_FLAG_CRXV;
+    video->MLVI.videoFrameCount = crm.frames;
+    video->MLVI.sourceFpsNom    = crm.fps_nom;
+    video->MLVI.sourceFpsDenom  = crm.fps_denom;
+
+    /* the decoded values have 14 bits also when the sensor data had 12 */
+    memcpy(video->RAWI.blockType, "RAWI", 4);
+    video->RAWI.blockSize                = sizeof(mlv_rawi_hdr_t);
+    video->RAWI.xRes                     = crm.width;
+    video->RAWI.yRes                     = crm.height;
+    video->RAWI.raw_info.width           = crm.width;
+    video->RAWI.raw_info.height          = crm.height;
+    video->RAWI.raw_info.pitch           = crm.width * bits / 8;
+    video->RAWI.raw_info.frame_size      = crm.width * crm.height / 8 * bits;
+    video->RAWI.raw_info.active_area.x2  = crm.width;
+    video->RAWI.raw_info.active_area.y2  = crm.height;
+    video->RAWI.raw_info.bits_per_pixel  = bits;
+    video->RAWI.raw_info.black_level     = 2048 >> (14 - bits);
+    video->RAWI.raw_info.white_level     = 16200 >> (14 - bits);
+    video->RAWI.raw_info.cfa_pattern     = 0x02010100; /* RGGB */
+
+    /* Magic Lantern's CRM header names the R6 on every camera it runs on. Here
+     * these files come from the EOS R8, so use its name and colour matrix */
+    memcpy(video->IDNT.blockType, "IDNT", 4);
+    video->IDNT.blockSize   = sizeof(mlv_idnt_hdr_t);
+    video->IDNT.cameraModel = crm.from_ml ? 0x80000487 : crm.model_id;
+    snprintf((char *)video->IDNT.cameraName, sizeof(video->IDNT.cameraName), "%s",
+             crm.from_ml ? "Canon EOS R8" : crm.camera);
+    int32_t * matrix = camidGetColorMatrix2(video->IDNT.cameraModel);
+    if (matrix) memcpy(video->RAWI.raw_info.color_matrix1, matrix, 18 * sizeof(int32_t));
+
+    memcpy(video->EXPO.blockType, "EXPO", 4);
+    video->EXPO.blockSize    = sizeof(mlv_expo_hdr_t);
+    video->EXPO.isoValue     = crm.iso;
+    video->EXPO.shutterValue = crm.shutter_us;
+
+    memcpy(video->LENS.blockType, "LENS", 4);
+    video->LENS.blockSize   = sizeof(mlv_lens_hdr_t);
+    video->LENS.focalLength = crm.focal_length;
+    video->LENS.aperture    = crm.aperture_x100;
+    snprintf((char *)video->LENS.lensName, sizeof(video->LENS.lensName), "%s", crm.lens);
+
+    int year, month, day, hour, minute, second;
+    if (sscanf(crm.date, "%d:%d:%d %d:%d:%d", &year, &month, &day, &hour, &minute, &second) == 6)
+    {
+        memcpy(video->RTCI.blockType, "RTCI", 4);
+        video->RTCI.blockSize = sizeof(mlv_rtci_hdr_t);
+        video->RTCI.tm_year   = year - 1900;
+        video->RTCI.tm_mon    = month - 1;
+        video->RTCI.tm_mday   = day;
+        video->RTCI.tm_hour   = hour;
+        video->RTCI.tm_min    = minute;
+        video->RTCI.tm_sec    = second;
+    }
+
+    /* no white balance in the file: "custom" makes the app start with its default */
+    memcpy(video->WBAL.blockType, "WBAL", 4);
+    video->WBAL.blockSize = sizeof(mlv_wbal_hdr_t);
+    video->WBAL.wb_mode   = 6;
+
+    crm_free(&crm);
+    return MLV_ERR_NONE;
+}
+
 int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error_message)
 {
     video->path = malloc( strlen(mlvPath) + 1 );
@@ -2508,6 +2628,13 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     for (int i = 0; i < video->filenum; ++i)
     {
         pthread_mutex_init(video->main_file_mutex + i, NULL);
+    }
+
+    if(crm_is_crm(video->file[0]))
+    {
+        int err = read_crm_clip(video, error_message);
+        if(err) return err;
+        goto short_cut;
     }
 
     /* In preview mode we don't need to waste time on audio loading from MAPP */
@@ -2914,7 +3041,8 @@ short_cut:
 preview_out:
 
     /* CRX: lossless or C-RAW, for the clip info */
-    video->crx_levels = (!(isMcrawLoaded(video)) && isMlvCrx(video)) ? crx_probe_levels(video) : -1;
+    if (isMlvCrm(video)) video->crx_levels = video->crm_cmp1[26] & 0xF;
+    else video->crx_levels = (!(isMcrawLoaded(video)) && isMlvCrx(video)) ? crx_probe_levels(video) : -1;
 
     /* NON compressed frame size */
     video->frame_size = (getMlvHeight(video) * getMlvWidth(video) * getMlvBitdepth(video)) / 8;

@@ -32,6 +32,14 @@ int crx_decode_frame(const uint8_t *data, uint32_t size,
 int crx_decode_crxv(const uint8_t *data, uint32_t size,
                     int width, int height, int bits, uint16_t *out);
 
+/* Decode one CRX sample with the CMP1 header that belongs to it, as in a .CRM
+ * file (one CMP1 for the whole clip).  bits is what crx_cmp1_bits() gives: the
+ * depth of the decoded values, or -1 if CMP1 can't be used. */
+int crx_cmp1_bits(const uint8_t *cmp1, uint32_t cmp1_size);
+int crx_decode_cmp1(const uint8_t *cmp1, uint32_t cmp1_size,
+                    const uint8_t *data, uint32_t size,
+                    int width, int height, int bits, uint16_t *out);
+
 /* Wavelet levels from the first bytes of a CRXV record (at least
  * CRXV_PROBE_SIZE): 0 = lossless, 3 = C-RAW, -1 = not a CRXV record */
 #define CRXV_PROBE_SIZE 224

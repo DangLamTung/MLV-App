@@ -179,7 +179,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     {
         QString fileName = QString( "%1" ).arg( argv[1] );
         //Exit if not an MLV file or aborted
-        if( QFile(fileName).exists() && fileName.endsWith( ".mlv", Qt::CaseInsensitive ) )
+        if( QFile(fileName).exists() && ( fileName.endsWith( ".mlv", Qt::CaseInsensitive ) || fileName.endsWith( ".crm", Qt::CaseInsensitive ) ) )
         {
             importNewMlv( fileName );
             //Show last imported file
@@ -384,7 +384,7 @@ bool MainWindow::event(QEvent *event)
         QFileOpenEvent *openEvent = static_cast<QFileOpenEvent *>(event);
         //Exit if not an MLV file or aborted
         QString fileName = openEvent->file();
-        if( QFile(fileName).exists() && fileName.endsWith( ".mlv", Qt::CaseInsensitive ) )
+        if( QFile(fileName).exists() && ( fileName.endsWith( ".mlv", Qt::CaseInsensitive ) || fileName.endsWith( ".crm", Qt::CaseInsensitive ) ) )
         {
             importNewMlv( fileName );
             //Show last imported file
@@ -436,6 +436,7 @@ void MainWindow::dropEvent(QDropEvent *event)
     {
         if( event->mimeData()->urls().at(0).path().endsWith( ".MLV", Qt::CaseInsensitive )
          || event->mimeData()->urls().at(0).path().endsWith( ".MCRAW", Qt::CaseInsensitive )
+         || event->mimeData()->urls().at(0).path().endsWith( ".CRM", Qt::CaseInsensitive )
          || event->mimeData()->urls().at(0).path().endsWith( ".FPM", Qt::CaseInsensitive )
          || event->mimeData()->urls().at(0).path().endsWith( ".COMMAND", Qt::CaseInsensitive ) )
         {
@@ -504,7 +505,7 @@ void MainWindow::openMlvSet( QStringList list )
         else
         {
             //Exit if not an MLV file or aborted
-            if( fileName == QString( "" ) || !(fileName.endsWith( ".mlv", Qt::CaseInsensitive ) || fileName.endsWith( ".mcraw", Qt::CaseInsensitive )) ) continue;
+            if( fileName == QString( "" ) || !(fileName.endsWith( ".mlv", Qt::CaseInsensitive ) || fileName.endsWith( ".mcraw", Qt::CaseInsensitive ) || fileName.endsWith( ".crm", Qt::CaseInsensitive )) ) continue;
             importNewMlv( fileName );
         }
     }
@@ -771,7 +772,7 @@ void MainWindow::on_actionOpen_triggered()
     //Open File Dialog
     QStringList files = QFileDialog::getOpenFileNames( this, tr("Open one or more MLV…"),
                                                     path,
-                                                    tr("Video (*.mlv *.MLV *.mcraw *.MCRAW)") );
+                                                    tr("Video (*.mlv *.MLV *.mcraw *.MCRAW *.crm *.CRM)") );
 
     if( files.empty() ) return;
 
@@ -784,7 +785,8 @@ void MainWindow::on_actionOpen_triggered()
         //Exit if not an MLV file or aborted
         if( fileName == QString( "" ) ||
             !(fileName.endsWith( ".mlv", Qt::CaseInsensitive ) ||
-              fileName.endsWith( ".mcraw", Qt::CaseInsensitive )) ) continue;
+              fileName.endsWith( ".mcraw", Qt::CaseInsensitive ) ||
+              fileName.endsWith( ".crm", Qt::CaseInsensitive )) ) continue;
 
         importNewMlv( fileName );
     }
@@ -7320,7 +7322,7 @@ void MainWindow::on_actionExport_triggered()
             //Sequences
             if( isExportSequence() )
             {
-                QString fileName = GET_CLIP( row )->getName().replace( ".mlv", "", Qt::CaseInsensitive );
+                QString fileName = QFileInfo( GET_CLIP( row )->getName() ).completeBaseName();
                 fileName.prepend( "/" );
                 fileName.prepend( folderName );
 
@@ -7329,7 +7331,7 @@ void MainWindow::on_actionExport_triggered()
             //Clips
             else
             {
-                QString fileName = GET_CLIP( row )->getName().replace( ".mlv", fileEnding, Qt::CaseInsensitive );
+                QString fileName = QFileInfo( GET_CLIP( row )->getName() ).completeBaseName().append( fileEnding );
                 fileName.prepend( "/" );
                 fileName.prepend( folderName );
 
@@ -7372,7 +7374,7 @@ void MainWindow::on_actionExport_triggered()
             int row = m_pProxyModel->mapToSource( selectedClips.at( i ) ).row();
 
             //Create Path+Name
-            QString fileName = GET_CLIP( row )->getName().replace( ".mlv", fileEnding, Qt::CaseInsensitive );
+            QString fileName = QFileInfo( GET_CLIP( row )->getName() ).completeBaseName().append( fileEnding );
             fileName.prepend( "/" );
             fileName.prepend( folderName );
 

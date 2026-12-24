@@ -100,6 +100,8 @@ typedef struct {
     uint32_t    frames;          /* Number of frames */
     uint32_t    frame_size;      /* NOT counting compression factor */
     int         compression_type;  /* mcraw compression type. legacy/binned: 6, default: 7 */
+    uint8_t *   crm_cmp1;        /* .CRM file: the CMP1 header of all frames, NULL for an MLV */
+    uint32_t    crm_cmp1_size;
     int         crx_levels;      /* CRX: DWT levels of the samples (0 lossless, 3 C-RAW), -1 unknown */
     frame_index_t * video_index;
 

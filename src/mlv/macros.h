@@ -35,6 +35,8 @@
 /* any CRX clip: bare samples (EOS M6 II) or CRXV records */
 #define isMlvCrx(video) \
     (((video)->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRXV)) ? 1 : 0)
+/* a .CRM file: the frames are CRX samples without any MLV block around them */
+#define isMlvCrm(video) ((video)->crm_cmp1 != NULL)
 /* CRX decoder setup (crx_decode_frame): Canon's full-raw encodes or mlv_lite's own */
 #define crxCfaLayout(videoClass) (((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_FULL) ? 0 : 1)
 #define crxEncType(videoClass)   ((((videoClass) & MLV_VIDEO_CLASS_FLAG_CRX_FULL) && \
